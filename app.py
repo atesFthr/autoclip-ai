@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 import gradio as gr
 import matplotlib
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
 
 from config import (
     BASE_DIR,
@@ -513,7 +514,8 @@ def _plot_dynamics(av: AnalyzedVideo, music: Optional[MusicAnalysis], plan: Edit
             ax.axvspan(c.start, c.end, color="#f59e0b", alpha=0.25)
 
     ax.set_ylim(0, 1.08)
-    ax.set_xlabel("Время в видео (сек)")
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _pos: format_time(x)))
+    ax.set_xlabel("Время в видео (мин:сек)")
     ax.set_ylabel("Оценка")
     title = f"Карта динамики — выбрано {len(plan.clips)} сцен"
     if music:
