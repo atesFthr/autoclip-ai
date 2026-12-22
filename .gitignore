@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Project runtime & media files
+.cache/
+cache/
+outputs/
+temp/
+tmp/
+*.npz
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+
+# Model weights
+models/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.bin
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

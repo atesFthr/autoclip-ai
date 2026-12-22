@@ -1,0 +1,168 @@
+"""End-to-end tests for AutoClip AI pipeline (0 API tokens, synthetic media)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import soundfile as sf
+
+from core.matcher import build_edit_plan
+from core.media_utils import get_ffmpeg_exe, probe_video
+from core.music_analyzer import analyze_music, prepare_music_track
+from core.renderer import render_edit_plan
+from core.vector_engine import VectorEngine
+from core.video_analyzer import analyze_video, normalize_ranges
+from core.watermark_remover import WatermarkConfig
+
+
+@pytest.fixture(scope="module")
+def synthetic_media(tmp_path_factory):
+    """Create a 12-second synthetic video (calm -> high motion + watermark) and 8-second rhythmic music."""
+    root = tmp_path_factory.mktemp("media")
+    raw_video = root / "raw.mp4"
+    video_with_audio = root / "test_video.mp4"
+    speech_wav = root / "speech.wav"
+    music_wav = root / "music.wav"
+
+    fps = 15
+    w, h = 320, 180
+    total_sec = 12
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(raw_video), fourcc, fps, (w, h))
+
+    for i in range(fps * total_sec):
+        t = i / float(fps)
+        frame = np.full((h, w, 3), 35, dtype=np.uint8)
+        if 4.0 <= t <= 8.5:
+            # High dynamic action section: fast moving bright shapes
+            cx = int((t * 170) % (w - 40)) + 20
+            cy = int((np.sin(t * 7.0) * 0.4 + 0.5) * (h - 40)) + 20
+            cv2.circle(frame, (cx, cy), 26, (40, 220, 255), -1)
+            cv2.rectangle(frame, (w - cx - 20, 20), (w - cx + 20, 80), (255, 80, 120), -1)
+        else:
+            # Calm section: slow subtle background
+            cv2.rectangle(frame, (120, 60), (200, 120), (90, 110, 100), -1)
+
+        # Simulated static watermark in top-right corner
+        cv2.putText(frame, "WM", (w - 48, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        writer.write(frame)
+    writer.release()
+
+    # Synthetic speech audio with clear pauses at 3.5s, 6.0s, 9.0s
+    sr = 16000
+    t_arr = np.linspace(0, total_sec, sr * total_sec, endpoint=False)
+    sig = 0.25 * np.sin(2 * np.pi * 600 * t_arr)
+    for pause_t in (3.5, 6.0, 9.0):
+        mask = (t_arr >= pause_t - 0.3) & (t_arr <= pause_t + 0.3)
+        sig[mask] = 0.0
+    sf.write(str(speech_wav), sig.astype(np.float32), sr)
+
+    ffmpeg = get_ffmpeg_exe()
+    subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(raw_video), "-i", str(speech_wav),
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+            str(video_with_audio),
+        ],
+        check=True,
+    )
+
+    # Synthetic music: calm 0-4s, beat drop 4-8s (120 BPM)
+    msr = 22050
+    mdur = 8
+    mt = np.linspace(0, mdur, msr * mdur, endpoint=False)
+    music = 0.08 * np.sin(2 * np.pi * 220 * mt)
+    for beat_t in np.arange(0.0, mdur, 0.5):
+        amp = 0.15 if beat_t < 4.0 else 0.75
+        env = np.exp(-35.0 * np.maximum(0.0, mt - beat_t)) * (mt >= beat_t)
+        music += amp * env * np.sin(2 * np.pi * 75 * mt)
+    sf.write(str(music_wav), np.clip(music, -0.95, 0.95).astype(np.float32), msr)
+
+    return {"video": video_with_audio, "music": music_wav, "root": root}
+
+
+def test_normalize_ranges():
+    assert normalize_ranges(60.0, None) == [(0.0, 60.0)]
+    assert normalize_ranges(60.0, [(10, 20), (19.9, 30), (45, 70)]) == [(10.0, 30.0), (45.0, 60.0)]
+
+
+def test_analyze_video_respects_source_ranges(synthetic_media):
+    ve = VectorEngine(use_openclip=False)
+    av = analyze_video(
+        str(synthetic_media["video"]),
+        ranges=[(3.0, 9.5)],
+        vector_engine=ve,
+        use_cache=False,
+        sample_fps=2.0,
+    )
+    assert len(av.timestamps) > 5
+    assert float(av.timestamps.min()) >= 2.9
+    assert float(av.timestamps.max()) <= 9.6
+    assert av.embeddings.shape[0] == len(av.timestamps)
+    assert len(av.speech_pauses) >= 1
+
+
+def test_music_analyzer_and_playlist_loop(synthetic_media, tmp_path):
+    looped = tmp_path / "looped.wav"
+    prepare_music_track([str(synthetic_media["music"])], target_duration=14.0, out_wav_path=looped)
+    ma = analyze_music(str(looped), min_slot_sec=1.0, max_slot_sec=3.0, target_duration=14.0)
+    assert ma.duration >= 13.5
+    assert len(ma.slots) >= 4
+    assert 60.0 <= ma.bpm <= 200.0
+
+
+def test_all_modes_and_render_with_watermark(synthetic_media, tmp_path):
+    ve = VectorEngine(use_openclip=False)
+    av = analyze_video(
+        str(synthetic_media["video"]),
+        ranges=[(2.0, 10.0)],
+        vector_engine=ve,
+        use_cache=False,
+        sample_fps=2.0,
+    )
+    ma = analyze_music(str(synthetic_media["music"]), min_slot_sec=1.0, max_slot_sec=2.5, target_duration=5.0)
+
+    # 1) Remix with music + 9:16 smart crop + delogo watermark removal
+    plan_remix = build_edit_plan(
+        [av],
+        mode="Пересортица / Клип (Remix)",
+        format_key="Shorts / Reels (9:16)",
+        target_duration=5.0,
+        music=ma,
+    )
+    assert len(plan_remix.clips) >= 2
+    out_shorts = tmp_path / "out_shorts.mp4"
+    wm = WatermarkConfig(mode="FFmpeg delogo (быстро)", boxes=[(270, 4, 42, 24)])
+    render_edit_plan(plan_remix, out_shorts, crop_mode="smart_track", watermark=wm, encoder_pref="libx264")
+    info_s = probe_video(str(out_shorts))
+    assert info_s.width == 1080 and info_s.height == 1920 and info_s.duration >= 3.5
+
+    # 2) Peak Highlight without music + Speech Guard + 16:9
+    plan_peak = build_edit_plan(
+        [av],
+        mode="Один лучший отрезок (Peak Highlight)",
+        format_key="Полноценное видео (16:9)",
+        target_duration=3.5,
+        music=None,
+        use_speech_guard=True,
+    )
+    assert len(plan_peak.clips) == 1
+    out_peak = tmp_path / "out_peak.mp4"
+    render_edit_plan(plan_peak, out_peak, watermark=WatermarkConfig(mode="Выкл"), encoder_pref="libx264")
+    info_p = probe_video(str(out_peak))
+    assert info_p.width == 1920 and info_p.height == 1080 and info_p.duration >= 2.0
+
+    # 3) Smart Digest
+    plan_digest = build_edit_plan(
+        [av],
+        mode="Сюжетная выжимка (Smart Digest)",
+        format_key="Полноценное видео (16:9)",
+        target_duration=5.0,
+        music=None,
+    )
+    assert len(plan_digest.clips) >= 1

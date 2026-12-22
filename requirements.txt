@@ -1,0 +1,10 @@
+gradio>=5.0.0
+opencv-python>=4.10.0
+numpy>=1.26.0
+scipy>=1.13.0
+librosa>=0.10.2
+soundfile>=0.12.1
+imageio-ffmpeg>=0.5.1
+Pillow>=10.0.0
+matplotlib>=3.9.0
+pytest>=8.0.0
