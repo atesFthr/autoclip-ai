@@ -624,7 +624,9 @@ def build_ui() -> gr.Blocks:
 
         # === SLIDE-OUT SETTINGS DRAWER (RIGHT SIDEBAR) ===
         with gr.Sidebar(open=False, position="right", width=440) as settings_sidebar:
-            gr.Markdown("## ⚙️ Настройки монтажа")
+            with gr.Row():
+                gr.Markdown("## ⚙️ Настройки монтажа")
+                close_settings_btn = gr.Button("✖️ Закрыть", variant="secondary", size="sm")
             gr.Markdown("Все тонкие галочки собраны здесь, чтобы не перегружать рабочие экраны.")
 
             gr.HTML(_tip("✨ Улучшение старого аниме (OVA 80–90х)", "Убирает мыло 360p, дымку VHS и делает контуры чёткими без добавления лишних кадров."))
@@ -841,7 +843,14 @@ def build_ui() -> gr.Blocks:
                 dynamics_plot = gr.Plot(label="График динамики и выбранные моменты")
 
                 with gr.Accordion("🎞️ Выбранные сцены (можно убрать лишнюю в 1 клик перед рендером)", open=True):
-                    scene_gallery = gr.Gallery(label="Превью сцен", columns=5, height=200)
+                    scene_gallery = gr.Gallery(
+                        label="Превью сцен",
+                        columns=4,
+                        height=260,
+                        object_fit="contain",
+                        allow_preview=False,
+                        preview=False,
+                    )
                     scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
 
                 output_video = gr.Video(label="Готовый ролик")
@@ -856,6 +865,12 @@ def build_ui() -> gr.Blocks:
             inputs=[state_sidebar_open],
             outputs=[state_sidebar_open, settings_sidebar],
         )
+        close_settings_btn.click(
+            fn=lambda: (False, gr.Sidebar(open=False)),
+            outputs=[state_sidebar_open, settings_sidebar],
+        )
+        settings_sidebar.collapse(fn=lambda: False, outputs=[state_sidebar_open])
+        settings_sidebar.expand(fn=lambda: True, outputs=[state_sidebar_open])
 
         # Workspace navigation
         go_to_editor_btn.click(fn=lambda: gr.Tabs(selected="tab_editor"), outputs=[main_tabs])
