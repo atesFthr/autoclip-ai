@@ -477,9 +477,11 @@ def download_captured_streams(
 
         # 2) Fallback (or primary for MP4/DASH): yt-dlp with IPv4, 60s timeout & full headers
         if not downloaded_ok:
+            # Use %(ext)s template so yt-dlp merges separate video+audio tracks cleanly into .mp4
+            stem_tmpl = str(out_file.with_suffix("")) + ".%(ext)s"
             opts = {
                 "format": "bestvideo+bestaudio/best",
-                "outtmpl": str(out_file),
+                "outtmpl": stem_tmpl,
                 "merge_output_format": "mp4",
                 "ffmpeg_location": ffmpeg_path,
                 "http_headers": headers,
@@ -497,14 +499,27 @@ def download_captured_streams(
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([st.url])
-                if out_file.exists() and out_file.stat().st_size > 0:
-                    succeeded.append(out_file)
+                final_candidate = out_file if out_file.exists() else None
+                if final_candidate is None:
+                    cands = [p for p in output_dir.glob(f"{out_file.stem}.*") if ".f" not in p.name]
+                    final_candidate = cands[0] if cands else None
+
+                if final_candidate and _is_playable_video(final_candidate):
+                    succeeded.append(final_candidate)
                 else:
-                    candidates = list(output_dir.glob(f"{out_file.stem}.*"))
-                    if candidates:
-                        succeeded.append(candidates[0])
-                    else:
-                        failed.append((st.display_label, "Файл не был создан (возможно, истёк токен ссылки — перезапустите серию в браузере)."))
+                    # Clean up unplayable/encrypted split fragments
+                    for leftover in output_dir.glob(f"{out_file.stem}*"):
+                        try:
+                            leftover.unlink()
+                        except Exception:
+                            pass
+                    failed.append(
+                        (
+                            st.display_label,
+                            "Поток зашифрован (DRM/нестандартное шифрование плеера) или повреждён. "
+                            "Попробуйте переключить плеер на сайте на другой источник (например, Sibnet, VK, Kodik, AniLibria).",
+                        )
+                    )
             except Exception as exc:
                 clean_err = _ANSI_RE.sub("", str(exc)).strip()
                 if last_error:
@@ -520,13 +535,24 @@ def download_captured_streams(
     return succeeded, failed
 
 
+def _is_playable_video(path: Path) -> bool:
+    """Verify that a downloaded file is a real playable video (not raw encrypted bytes)."""
+    try:
+        if not path.exists() or path.stat().st_size < 10000:
+            return False
+        info = probe_video(str(path))
+        return info.width > 0 and info.height > 0 and info.duration > 0.5
+    except Exception:
+        return False
+
+
 def _download_hls_with_ffmpeg(
     ffmpeg_path: str,
     m3u8_url: str,
     out_file: Path,
     headers: Dict[str, str],
 ) -> Tuple[bool, str]:
-    """Download an HLS .m3u8 stream directly with FFmpeg (fast remux, handles custom anime CDNs)."""
+    """Download an HLS .m3u8 stream directly with FFmpeg (fast remux, supports standard HLS AES-128)."""
     header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     cmd = [
         ffmpeg_path,
@@ -534,6 +560,8 @@ def _download_hls_with_ffmpeg(
         "-loglevel",
         "error",
         "-y",
+        "-protocol_whitelist",
+        "file,http,https,tcp,tls,crypto",
         "-rw_timeout",
         "30000000",
         "-allowed_extensions",
@@ -560,7 +588,7 @@ def _download_hls_with_ffmpeg(
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
-        if res.returncode == 0 and out_file.exists() and out_file.stat().st_size > 10000:
+        if res.returncode == 0 and _is_playable_video(out_file):
             return True, ""
         err = (res.stderr or "").strip()[-300:]
         return False, err or f"exit code {res.returncode}"
