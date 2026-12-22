@@ -621,10 +621,10 @@ def build_ui() -> gr.Blocks:
             with gr.Tab("📥 1. Скачать референсы (YouTube / Ссылки)", id="tab_download"):
                 with gr.Row():
                     with gr.Column(scale=2):
-                        gr.HTML(_tip("Ссылки на видео или музыку", "Вставьте одну или несколько ссылок с новой строки (YouTube, VK, Twitch и др.). Можно скачать и видео, и музыку в MP3."))
+                        gr.HTML(_tip("Ссылки на видео, аниме или музыку", "Поддерживаются YouTube, VK, Rutube, Twitch, аниме-сайты (авто-поиск плеера/потока), а также прямые ссылки на .m3u8 и .mp4. Если сайт с защитой Cloudflare/выбором серии — вставьте прямую ссылку на поток (.m3u8) или плеер."))
                         dl_urls_tb = gr.Textbox(
                             lines=3,
-                            placeholder="https://www.youtube.com/watch?v=...",
+                            placeholder="https://www.youtube.com/watch?v=... или ссылка на аниме-сайт / .m3u8 / .mp4",
                             show_label=False,
                         )
                     with gr.Column(scale=1):

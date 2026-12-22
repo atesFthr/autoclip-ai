@@ -18,6 +18,7 @@ from config import (
     set_storage_root,
 )
 from core.media_utils import get_ffmpeg_exe
+from core.stream_sniffer import DESKTOP_UA, sniff_video_streams
 
 
 def get_folder_presets(root: Optional[Path] = None) -> Dict[str, Path]:
@@ -161,19 +162,21 @@ def fetch_media_info(
     url: str,
     cookies_from_browser: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Inspect URL metadata without downloading."""
+    """Inspect URL metadata without downloading (with automatic anime/video site sniffer fallback)."""
+    resolved_url, referer = _resolve_url_if_needed(url, cookies_from_browser=cookies_from_browser)
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
         "skip_download": True,
+        "http_headers": {"User-Agent": DESKTOP_UA, **({"Referer": referer} if referer else {})},
     }
     if cookies_from_browser and cookies_from_browser != "none":
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+            info = ydl.extract_info(resolved_url, download=False)
     except Exception as exc:
         raise DownloaderError(f"Не удалось прочитать ссылку: {exc}") from exc
 
@@ -195,7 +198,43 @@ def fetch_media_info(
         "is_playlist": info.get("_type") == "playlist" or "entries" in info,
         "playlist_count": info.get("playlist_count") or len(info.get("entries") or []),
         "available_heights": heights,
+        "resolved_url": resolved_url,
     }
+
+
+def _resolve_url_if_needed(
+    url: str,
+    cookies_from_browser: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
+    """Test if yt-dlp natively supports url; otherwise sniff streams/embeds from the page."""
+    test_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "http_headers": {"User-Agent": DESKTOP_UA},
+    }
+    if cookies_from_browser and cookies_from_browser != "none":
+        test_opts["cookiesfrombrowser"] = (cookies_from_browser,)
+
+    try:
+        with yt_dlp.YoutubeDL(test_opts) as ydl:
+            ydl.extract_info(url, download=False)
+        return url, None
+    except Exception as exc:
+        err_str = str(exc).lower()
+        if "unsupported url" not in err_str and "unable to extract" not in err_str:
+            # Let yt-dlp try normally or surface the real error
+            pass
+
+    sniff = sniff_video_streams(url)
+    if sniff.streams:
+        return sniff.streams[0], sniff.referer or url
+    if sniff.embeds:
+        return sniff.embeds[0], sniff.referer or url
+    if sniff.blocked_reason:
+        raise DownloaderError(sniff.blocked_reason)
+    return url, None
 
 
 def download_batch(
@@ -278,8 +317,15 @@ def download_batch(
             opts["cookiesfrombrowser"] = (config.cookies_from_browser,)
 
         try:
+            resolved_url, referer = _resolve_url_if_needed(
+                url, cookies_from_browser=config.cookies_from_browser
+            )
+            opts["http_headers"] = {
+                "User-Agent": DESKTOP_UA,
+                **({"Referer": referer} if referer else {}),
+            }
             with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+                ydl.download([resolved_url])
             # Prefer final merged/converted file (last recorded existing path)
             valid = [p for p in downloaded_for_item if p.exists()]
             if valid:

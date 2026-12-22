@@ -258,3 +258,22 @@ def test_downloader_helpers(tmp_path):
     (tmp_path / "track1.mp3").write_bytes(b"456")
     vids, auds = list_media_in_folder(tmp_path)
     assert len(vids) == 1 and len(auds) == 1
+
+
+def test_stream_sniffer_html_extraction():
+    from core.stream_sniffer import extract_streams_and_embeds_from_html
+
+    sample_html = """
+    <html><body>
+      <iframe src="https://vk.com/video_ext.php?oid=-123&id=456"></iframe>
+      <script>var src = "https://cdn.example.com/anime/ep1/master.m3u8?token=abc";</script>
+    </body></html>
+    """
+    res = extract_streams_and_embeds_from_html(sample_html, "https://anime-site.example/item/1")
+    assert res.blocked_reason is None
+    assert "https://cdn.example.com/anime/ep1/master.m3u8?token=abc" in res.streams
+    assert "https://vk.com/video_ext.php?oid=-123&id=456" in res.embeds
+
+    cf_html = "<html><title>Just a moment...</title><div class='cf-turnstile'></div></html>"
+    res_cf = extract_streams_and_embeds_from_html(cf_html, "https://protected.example/")
+    assert res_cf.blocked_reason is not None
