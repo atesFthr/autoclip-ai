@@ -204,3 +204,40 @@ def test_mcp_server_tools(synthetic_media, tmp_path):
     assert res["status"] == "ok"
     assert Path(res["output_path"]).exists()
     assert res["resolution"] == "1080x1920"
+
+
+def test_anime_enhancer_and_4_3_bar_detection(tmp_path):
+    from core.anime_enhancer import AnimeEnhanceConfig, build_anime_restore_filters, detect_black_bars
+
+    # Create a 4:3 pillarboxed clip (black bars on left & right inside 320x180)
+    bar_vid = tmp_path / "pillarbox.mp4"
+    writer = cv2.VideoWriter(str(bar_vid), cv2.VideoWriter_fourcc(*"mp4v"), 24, (320, 180))
+    for _ in range(24):
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        frame[:, 40:280] = (90, 130, 180)  # 240x180 = 4:3 content
+        writer.write(frame)
+    writer.release()
+
+    crop = detect_black_bars(str(bar_vid), 0.0, 1.0)
+    assert crop is not None
+    cw, ch, cx, cy = crop
+    assert 230 <= cw <= 244 and cx >= 38
+
+    filters = build_anime_restore_filters(1.0)
+    assert any("cas=" in f for f in filters)
+    assert any("hqdn3d=" in f for f in filters)
+
+    # Verify full render with AnimeEnhanceConfig preserving native 24fps
+    ve = VectorEngine(use_openclip=False)
+    av = analyze_video(str(bar_vid), vector_engine=ve, use_cache=False, sample_fps=4.0)
+    plan = build_edit_plan([av], mode="Один лучший отрезок (Peak Highlight)", format_key="Shorts / Reels (9:16)", target_duration=1.0)
+    out_anime = tmp_path / "anime_out.mp4"
+    render_edit_plan(
+        plan,
+        out_anime,
+        anime_enhance=AnimeEnhanceConfig(mode="Быстрая аниме-реставрация (FFmpeg)", auto_crop_4_3=True, preserve_native_fps=True),
+        encoder_pref="libx264",
+    )
+    info = probe_video(str(out_anime))
+    assert info.width == 1080 and info.height == 1920
+    assert abs(info.fps - 24.0) < 0.5

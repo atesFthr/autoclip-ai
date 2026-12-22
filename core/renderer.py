@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
+from core.anime_enhancer import (
+    AnimeEnhanceConfig,
+    build_anime_restore_filters,
+    detect_black_bars,
+    upscale_segment_realesrgan,
+)
 from core.matcher import ClipDecision, EditPlan
 from core.media_utils import detect_best_h264_encoder, get_ffmpeg_exe, probe_video
 from core.smart_crop import build_crop_filter, estimate_subject_center_x
@@ -19,6 +25,7 @@ def render_edit_plan(
     output_path: Path,
     crop_mode: str = "smart_track",
     watermark: Optional[WatermarkConfig] = None,
+    anime_enhance: Optional[AnimeEnhanceConfig] = None,
     keep_original_audio: bool = True,
     orig_audio_volume: float = DEFAULT_ORIG_AUDIO_MIX,
     encoder_pref: str = "auto",
@@ -32,10 +39,22 @@ def render_edit_plan(
     ffmpeg = get_ffmpeg_exe()
     encoder = detect_best_h264_encoder(encoder_pref)
     preset = FORMAT_PRESETS.get(plan.format_name, FORMAT_PRESETS["Shorts / Reels (9:16)"])
-    dst_w, dst_h, dst_fps = preset.width, preset.height, preset.fps
+    dst_w, dst_h, dst_fps = preset.width, preset.height, float(preset.fps)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    video_info_cache: Dict[str, tuple[int, int, bool]] = {}
+    video_info_cache: Dict[str, tuple[int, int, float, bool]] = {}
+    black_bar_cache: Dict[str, Optional[tuple[int, int, int, int]]] = {}
+
+    # If preserve_native_fps is enabled, keep the primary source video's native FPS (e.g. 23.976 for anime)
+    if anime_enhance and anime_enhance.preserve_native_fps:
+        first_info = probe_video(active_clips[0].video_path)
+        dst_fps = first_info.fps
+        video_info_cache[active_clips[0].video_path] = (
+            first_info.width,
+            first_info.height,
+            first_info.fps,
+            first_info.has_audio,
+        )
 
     with tempfile.TemporaryDirectory(dir=str(OUTPUT_DIR)) as tmpdir:
         tmp = Path(tmpdir)
@@ -50,21 +69,31 @@ def render_edit_plan(
 
             if clip.video_path not in video_info_cache:
                 vinfo = probe_video(clip.video_path)
-                video_info_cache[clip.video_path] = (vinfo.width, vinfo.height, vinfo.has_audio)
-            src_w, src_h, has_audio = video_info_cache[clip.video_path]
+                video_info_cache[clip.video_path] = (vinfo.width, vinfo.height, vinfo.fps, vinfo.has_audio)
+            src_w, src_h, src_fps, has_audio = video_info_cache[clip.video_path]
 
-            # Build filter chain: watermark (on source coordinates) -> smart crop / scale
+            # Build filter chain: watermark (on source coords) -> 4:3 black-bar crop -> anime restore -> smart crop
             vf_parts: List[str] = []
             if watermark and watermark.mode not in ("Выкл", "Inpainting (Telea / прыгающий WM)", "Свой логотип поверх"):
                 vf_parts.extend(build_ffmpeg_wm_filters(watermark, src_w, src_h))
 
+            eff_w, eff_h = src_w, src_h
+            if anime_enhance and anime_enhance.auto_crop_4_3:
+                if clip.video_path not in black_bar_cache:
+                    black_bar_cache[clip.video_path] = detect_black_bars(
+                        clip.video_path, clip.start, clip.end
+                    )
+                bar_crop = black_bar_cache[clip.video_path]
+                if bar_crop is not None:
+                    bw, bh, bx, by = bar_crop
+                    vf_parts.append(f"crop={bw}:{bh}:{bx}:{by}")
+                    eff_w, eff_h = bw, bh
+
             center_x = 0.5
             if dst_h > dst_w and crop_mode == "smart_track":
                 center_x = estimate_subject_center_x(
-                    clip.video_path, clip.start, clip.end, src_w, src_h
+                    clip.video_path, clip.start, clip.end, eff_w, eff_h
                 )
-
-            crop_vf = build_crop_filter(src_w, src_h, dst_w, dst_h, crop_mode, center_x)
 
             seg_source = Path(clip.video_path)
             seg_start = clip.start
@@ -86,6 +115,41 @@ def render_edit_plan(
                 if inpaint_video_segment(raw_cut, inpainted, watermark):
                     seg_source = inpainted
                     seg_start = 0.0
+
+            # Optional Real-ESRGAN Vulkan AI Upscaling (realesr-animevideov3 on AMD RX 570, native FPS!)
+            if anime_enhance and anime_enhance.mode == "AI Апскейл (Real-ESRGAN Vulkan)":
+                ai_in = tmp / f"ai_in_{idx:04d}.mp4"
+                ai_out = tmp / f"ai_out_{idx:04d}.mp4"
+                pre_vf = ",".join(vf_parts) if vf_parts else "null"
+                _run_ffmpeg(
+                    [
+                        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-ss", f"{seg_start:.3f}", "-i", str(seg_source),
+                        "-t", f"{seg_dur:.3f}", "-an",
+                        "-vf", pre_vf,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17",
+                        str(ai_in),
+                    ]
+                )
+                if upscale_segment_realesrgan(
+                    ai_in,
+                    ai_out,
+                    fps=src_fps,
+                    scale=anime_enhance.upscale_factor,
+                    model_name=anime_enhance.model_name,
+                ):
+                    seg_source = ai_out
+                    seg_start = 0.0
+                    vf_parts = []  # already applied before upscale
+                    up_info = probe_video(str(ai_out))
+                    eff_w, eff_h = up_info.width, up_info.height
+                else:
+                    # Fallback to FFmpeg anime restoration if Real-ESRGAN binary is missing
+                    vf_parts.extend(build_anime_restore_filters(anime_enhance.strength))
+            elif anime_enhance and anime_enhance.mode == "Быстрая аниме-реставрация (FFmpeg)":
+                vf_parts.extend(build_anime_restore_filters(anime_enhance.strength))
+
+            crop_vf = build_crop_filter(eff_w, eff_h, dst_w, dst_h, crop_mode, center_x)
 
             part_out = tmp / f"part_{idx:04d}.mp4"
             cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
@@ -109,6 +173,13 @@ def render_edit_plan(
                 cmd += ["-i", str(watermark.logo_path)]
                 logo_input_idx = 1 if orig_audio_input_idx == 0 else 2
 
+            # Decide audio strategy BEFORE adding output filter options (-vf / -filter_complex)
+            need_orig_audio = (plan.music_path is None) or (keep_original_audio and orig_audio_volume > 0.01)
+            null_audio_idx: Optional[int] = None
+            if not (need_orig_audio and has_audio):
+                cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+                null_audio_idx = len([x for x in cmd if x == "-i"]) - 1
+
             # Assemble video filtergraph
             if logo_input_idx is not None and watermark and watermark.boxes:
                 bx, by, bw, bh = watermark.boxes[0]
@@ -117,31 +188,27 @@ def render_edit_plan(
                     f"[0:v]{pre_chain}null[v0];"
                     f"[{logo_input_idx}:v]scale={bw}:{bh}[lg];"
                     f"[v0][lg]overlay={bx}:{by}[vwm];"
-                    f"[vwm]{crop_vf},fps={dst_fps},format=yuv420p[vout]"
+                    f"[vwm]{crop_vf},fps={dst_fps:.4f},format=yuv420p[vout]"
                 )
                 cmd += ["-filter_complex", fc, "-map", "[vout]"]
             elif ";" in crop_vf or any(";" in p for p in vf_parts):
                 chain = ";".join(vf_parts + [crop_vf])
                 # Wrap cleanly via filter_complex
-                fc = f"[0:v]{chain},fps={dst_fps},format=yuv420p[vout]"
+                fc = f"[0:v]{chain},fps={dst_fps:.4f},format=yuv420p[vout]"
                 cmd += ["-filter_complex", fc, "-map", "[vout]"]
             else:
-                vf_all = ",".join(vf_parts + [crop_vf, f"fps={dst_fps}", "format=yuv420p"])
+                vf_all = ",".join(vf_parts + [crop_vf, f"fps={dst_fps:.4f}", "format=yuv420p"])
                 cmd += ["-vf", vf_all, "-map", "0:v:0"]
 
             cmd += ["-t", f"{seg_dur:.3f}"]
 
-            # Audio handling per part
-            need_orig_audio = (plan.music_path is None) or (keep_original_audio and orig_audio_volume > 0.01)
-            if need_orig_audio and has_audio:
+            # Audio mapping per part
+            if null_audio_idx is None:
                 vol = 1.0 if plan.music_path is None else float(orig_audio_volume)
                 af = f"volume={vol:.2f},afade=t=in:st=0:d=0.08,afade=t=out:st={max(0.0, seg_dur - 0.08):.3f}:d=0.08"
                 cmd += ["-map", f"{orig_audio_input_idx}:a:0", "-af", af, "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k"]
             else:
-                # Generate silent stereo audio so concat never fails on mixed audio/no-audio clips
-                cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-                null_idx = len([x for x in cmd if x == "-i"]) - 1
-                cmd += ["-map", f"{null_idx}:a:0", "-shortest", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"]
+                cmd += ["-map", f"{null_audio_idx}:a:0", "-shortest", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"]
 
             cmd += _video_encoder_args(encoder)
             cmd += [str(part_out)]

@@ -20,6 +20,7 @@ except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
 from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
+from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
 from core.matcher import build_edit_plan
 from core.media_utils import detect_best_h264_encoder, probe_video
 from core.music_analyzer import MusicAnalysis, analyze_music, prepare_music_track
@@ -75,6 +76,12 @@ def autoclip_list_presets() -> Dict[str, Any]:
             "Свой логотип поверх",
             "Inpainting (Telea / прыгающий WM)",
         ],
+        "anime_enhance_modes": [
+            "Выкл",
+            "Быстрая аниме-реставрация (FFmpeg)",
+            "AI Апскейл (Real-ESRGAN Vulkan)",
+        ],
+        "realesrgan_vulkan_ready": find_realesrgan_exe() is not None,
         "hardware_encoder": detect_best_h264_encoder("auto"),
         "vector_backend": _get_vector_engine().backend,
     }
@@ -194,6 +201,10 @@ def autoclip_create_clip(
     watermark_track_jumping: bool = False,
     watermark_logo_path: Optional[str] = None,
     watermark_zoom_percent: float = 10.0,
+    anime_enhance_mode: str = "Выкл",
+    auto_crop_4_3: bool = True,
+    preserve_native_fps: bool = True,
+    anime_strength: float = 1.0,
     use_speech_guard: bool = True,
     keep_original_audio: bool = True,
     orig_audio_volume: float = DEFAULT_ORIG_AUDIO_MIX,
@@ -247,12 +258,20 @@ def autoclip_create_clip(
         zoom_percent=float(watermark_zoom_percent),
     )
 
+    anime_cfg = AnimeEnhanceConfig(
+        mode=anime_enhance_mode,
+        auto_crop_4_3=bool(auto_crop_4_3),
+        preserve_native_fps=bool(preserve_native_fps),
+        strength=float(anime_strength),
+    )
+
     out_file = Path(output_path) if output_path else (OUTPUT_DIR / f"autoclip_mcp_{int(time.time())}.mp4")
     render_edit_plan(
         plan=plan,
         output_path=out_file,
         crop_mode=crop_mode,
         watermark=wm_cfg,
+        anime_enhance=anime_cfg,
         keep_original_audio=bool(keep_original_audio),
         orig_audio_volume=float(orig_audio_volume),
     )

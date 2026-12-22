@@ -29,8 +29,9 @@ tmp/
 *.ogg
 *.m4a
 
-# Model weights
+# Model weights & local binaries
 models/
+tools/
 *.pt
 *.pth
 *.onnx
