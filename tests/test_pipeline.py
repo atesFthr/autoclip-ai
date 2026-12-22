@@ -367,3 +367,18 @@ def test_batch_split_into_multiple_shorts():
     batches = split_plan_into_batches(plan, max_batch_sec=58.0)
     assert len(batches) == 3  # 40s + 40s + 40s
     assert all(b.total_duration <= 58.0 for b in batches)
+
+
+def test_instant_preview_and_smart_seek_meta(synthetic_media):
+    from app import _prepare_instant_preview_source, on_nudge_trim
+
+    # MP4 files stream directly with 0.0 offset (zero re-encoding!)
+    src, off = _prepare_instant_preview_source(str(synthetic_media["video"]), 4.0, 8.0)
+    assert src == str(synthetic_media["video"]) and off == 0.0
+
+    # Start nudge -> seek_mode="start"; End nudge -> seek_mode="end" (jumps to last 5s)
+    ns1, ne1, html_s = on_nudge_trim(10.0, 20.0, -1.0, 0.0, 0.0)
+    assert ns1 == 9.0 and ne1 == 20.0 and 'data-seek="start"' in html_s
+
+    ns2, ne2, html_e = on_nudge_trim(10.0, 20.0, 0.0, 1.0, 0.0)
+    assert ns2 == 10.0 and ne2 == 21.0 and 'data-seek="end"' in html_e

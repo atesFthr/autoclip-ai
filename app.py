@@ -19,6 +19,8 @@ from config import (
     REFERENCE_SUBFOLDERS,
     get_output_dir,
     get_storage_root,
+    load_audio_settings,
+    save_audio_settings,
     set_storage_root,
 )
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
@@ -199,6 +201,94 @@ HOTKEYS_JS = """
             clickBtn(dx < 0 ? "#btn-move-left" : "#btn-move-right");
         }
     });
+
+    // === Instant Mini-Player Controller: auto-loop, smart seek (start vs end-5s) & saved volume ===
+    window.__autoclipWin = { start: 0, end: 0, offset: 0, active: false, lastNonce: "" };
+
+    const getPreviewVideo = () => document.querySelector("#clip-preview-video video");
+
+    const restoreSavedVolume = (vid) => {
+        if (!vid) return;
+        try {
+            const savedVol = localStorage.getItem("autoclip_player_vol");
+            const savedMuted = localStorage.getItem("autoclip_player_muted");
+            if (savedVol !== null) vid.volume = Math.max(0, Math.min(1, parseFloat(savedVol)));
+            if (savedMuted !== null) vid.muted = savedMuted === "true";
+        } catch (err) {}
+    };
+
+    const bindVideoEvents = (vid) => {
+        if (!vid || vid.__autoclipBound) return;
+        vid.__autoclipBound = true;
+        restoreSavedVolume(vid);
+
+        vid.addEventListener("loadedmetadata", () => {
+            restoreSavedVolume(vid);
+            const w = window.__autoclipWin;
+            if (w.active && w.end > w.start) {
+                const target = Math.max(0, w.start - w.offset);
+                if (Math.abs(vid.currentTime - target) > 0.3) {
+                    vid.currentTime = target;
+                }
+                vid.play().catch(() => {});
+            }
+        });
+
+        vid.addEventListener("volumechange", () => {
+            try {
+                localStorage.setItem("autoclip_player_vol", String(vid.volume));
+                localStorage.setItem("autoclip_player_muted", String(vid.muted));
+            } catch (err) {}
+        });
+
+        vid.addEventListener("timeupdate", () => {
+            const w = window.__autoclipWin;
+            if (!w.active || w.end <= w.start) return;
+            const relStart = Math.max(0, w.start - w.offset);
+            const relEnd = Math.max(relStart + 0.3, w.end - w.offset);
+            if (vid.currentTime >= relEnd - 0.05 || vid.currentTime < relStart - 0.5) {
+                vid.currentTime = relStart;
+                if (vid.paused) vid.play().catch(() => {});
+            }
+        });
+
+        vid.addEventListener("ended", () => {
+            const w = window.__autoclipWin;
+            if (!w.active || w.end <= w.start) return;
+            vid.currentTime = Math.max(0, w.start - w.offset);
+            vid.play().catch(() => {});
+        });
+    };
+
+    const syncClipWindowFromDom = () => {
+        const meta = document.querySelector("#clip-window-meta [data-clip-nonce]");
+        const vid = getPreviewVideo();
+        if (vid) bindVideoEvents(vid);
+        if (!meta) return;
+
+        const nonce = meta.getAttribute("data-clip-nonce") || "";
+        if (nonce === window.__autoclipWin.lastNonce) return;
+
+        const s = parseFloat(meta.getAttribute("data-start") || "0");
+        const e = parseFloat(meta.getAttribute("data-end") || "0");
+        const off = parseFloat(meta.getAttribute("data-offset") || "0");
+        const seekMode = meta.getAttribute("data-seek") || "start";
+
+        window.__autoclipWin = { start: s, end: e, offset: off, active: e > s, lastNonce: nonce };
+        if (vid && e > s) {
+            const relStart = Math.max(0, s - off);
+            const relEnd = Math.max(relStart + 0.3, e - off);
+            const seekTarget = seekMode === "end" ? Math.max(relStart, relEnd - 5.0) : relStart;
+            if (vid.readyState >= 1) {
+                vid.currentTime = seekTarget;
+                vid.play().catch(() => {});
+            }
+        }
+    };
+
+    const observer = new MutationObserver(() => syncClipWindowFromDom());
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+    setInterval(syncClipWindowFromDom, 400);
 }
 """
 
@@ -584,14 +674,38 @@ def _format_plan_summary_md(plan: Optional[EditPlan], split_multi: bool, max_sho
     return base
 
 
-def _render_preview_for_clip(clip) -> Optional[str]:
-    # Save mini-previews inside BASE_DIR/.cache/previews so Gradio always serves them reliably
+def _clip_window_meta_html(start: float, end: float, offset: float = 0.0, seek_mode: str = "start") -> str:
+    dur = max(0.0, float(end) - float(start))
+    nonce = f"{time.time_ns()}"
+    mode_txt = "начало" if seek_mode == "start" else "последние 5с до конца"
+    return (
+        f'<div data-clip-nonce="{nonce}" data-start="{start:.2f}" data-end="{end:.2f}" '
+        f'data-offset="{offset:.2f}" data-seek="{seek_mode}" '
+        f'style="font-size:0.88rem;color:#93c5fd;margin:2px 0;">'
+        f'🔁 Авто-повтор: <b>{format_time(start)} — {format_time(end)}</b> ({dur:.1f}с) | переход: {mode_txt}'
+        f"</div>"
+    )
+
+
+def _prepare_instant_preview_source(video_path: str, start: float, end: float) -> Tuple[Optional[str], float]:
+    """Return (playable_mp4_path, buffer_offset_sec) for zero-reencode instant trimming.
+
+    For MP4 files, streams directly from the original file (0ms wait, unlimited range across whole episode!).
+    For non-MP4 files (.mkv/.avi), creates a fast ±2 minute buffer MP4 once.
+    """
+    p = Path(video_path)
+    if p.exists() and p.suffix.lower() == ".mp4":
+        return str(p), 0.0
+
+    vinfo = probe_video(video_path)
+    buf_start = max(0.0, float(start) - 120.0)
+    buf_end = min(vinfo.duration, float(end) + 120.0)
     prev_dir = BASE_DIR / ".cache" / "previews"
-    out_p = prev_dir / f"clip_{clip.clip_id}_{int(clip.start * 10)}_{int(clip.end * 10)}.mp4"
+    out_p = prev_dir / f"buf_{abs(hash(video_path)) % 100000}_{int(buf_start)}_{int(buf_end)}.mp4"
     if out_p.exists() and out_p.stat().st_size > 1000:
-        return str(out_p)
-    built = make_clip_preview(clip.video_path, clip.start, clip.end, out_p)
-    return str(built) if built else None
+        return str(out_p), buf_start
+    built = make_clip_preview(video_path, buf_start, buf_end, out_p)
+    return (str(built), buf_start) if built else (None, 0.0)
 
 
 def on_scene_selected(
@@ -603,34 +717,36 @@ def on_scene_selected(
     pan_y_pct: float,
     evt: gr.SelectData,
 ):
-    """When user clicks a scene card: outline it, play its mini-video, sync CapCut preview & populate trim sliders."""
+    """When user clicks a scene card: outline it, load instant zero-reencode player, sync CapCut preview & trim sliders."""
     if plan is None or not plan.clips:
-        return -1, None, gr.update(), gr.update(), "Сначала нажмите «1. Найти лучшие сцены».", gr.update(), gr.update()
+        return -1, 0.0, None, gr.update(), gr.update(), "Сначала нажмите «1. Найти лучшие сцены».", "", gr.update(), gr.update()
     enabled = [c for c in plan.clips if c.enabled]
     idx = int(evt.index) if evt and evt.index is not None else -1
     if idx < 0 or idx >= len(enabled):
-        return -1, None, gr.update(), gr.update(), "Выберите сцену кликом по картинке.", gr.update(), gr.update()
+        return -1, 0.0, None, gr.update(), gr.update(), "Выберите сцену кликом по картинке.", "", gr.update(), gr.update()
 
     clip = enabled[idx]
     vinfo = probe_video(clip.video_path)
     max_dur = max(clip.end + 1.0, round(vinfo.duration, 1))
-    preview_path = _render_preview_for_clip(clip)
+    preview_path, buf_offset = _prepare_instant_preview_source(clip.video_path, clip.start, clip.end)
 
-    # Sync CapCut live preview to this specific scene's middle frame
     scene_frame = extract_frame_at(clip.video_path, 0.5 * (clip.start + clip.end))
     cc_prev = on_update_capcut_preview(scene_frame, format_key, crop_mode_label, zoom_pct, pan_x_pct, pan_y_pct)
 
     info_md = (
         f"**Выбрана сцена #{clip.clip_id}** (позиция **{idx + 1}/{len(enabled)}**, `{Path(clip.video_path).name}`) | "
         f"`{format_time(clip.start)} — {format_time(clip.end)}` (**{clip.duration:.1f}с**) | "
-        "**`←`/`→` или `Tab`** — сдвиг | **`Delete`** — удалить | **`Ctrl+Z/Я`** — отмена."
+        "Кнопки `±1с` и ползунки перематывают видео **мгновенно без перезаписи**!"
     )
+    meta_html = _clip_window_meta_html(clip.start, clip.end, offset=buf_offset, seek_mode="start")
     return (
         clip.clip_id,
+        buf_offset,
         preview_path,
         gr.update(minimum=0.0, maximum=max_dur, value=round(clip.start, 2), step=0.1),
         gr.update(minimum=0.0, maximum=max_dur, value=round(clip.end, 2), step=0.1),
         info_md,
+        meta_html,
         scene_frame,
         cc_prev,
     )
@@ -686,6 +802,8 @@ def on_apply_clip_trim(
     undo_stack: List,
     analyzed_first: Optional[AnalyzedVideo],
     music_cached: Optional[MusicAnalysis],
+    split_multi: bool,
+    max_batch_sec: float,
 ):
     if plan is None or selected_clip_id < 0:
         raise gr.Error("Сначала кликните по нужной сцене в галерее!")
@@ -703,27 +821,28 @@ def on_apply_clip_trim(
     clip.end = e
 
     gallery_items, choices = _build_gallery_and_choices(plan)
-    preview_path = _render_preview_for_clip(clip)
     fig = _plot_dynamics(analyzed_first, music_cached, plan) if analyzed_first is not None else gr.update()
+    summary_md = _format_plan_summary_md(plan, split_multi, max_batch_sec)
     info_md = (
-        f"✅ Обновлена сцена **#{clip.clip_id}**: `{format_time(s)} — {format_time(e)}` (**{clip.duration:.1f}с**) | "
-        f"Итого клип: ~**{plan.total_duration:.1f}с**"
+        f"✅ Границы сцены **#{clip.clip_id}** сохранены: `{format_time(s)} — {format_time(e)}` (**{clip.duration:.1f}с**) | "
+        f"Итого клип: ~**{format_time(plan.total_duration)}**"
     )
     return (
         plan,
         new_stack,
-        preview_path,
         gallery_items,
         gr.update(choices=choices, value=choices),
         fig,
         info_md,
+        summary_md,
     )
 
 
-def on_nudge_trim(start_val: float, end_val: float, delta_start: float, delta_end: float):
+def on_nudge_trim(start_val: float, end_val: float, delta_start: float, delta_end: float, buf_offset: float):
     ns = max(0.0, round(float(start_val) + delta_start, 2))
     ne = max(ns + 0.4, round(float(end_val) + delta_end, 2))
-    return ns, ne
+    seek_mode = "end" if abs(delta_end) > 0 else "start"
+    return ns, ne, _clip_window_meta_html(ns, ne, offset=float(buf_offset or 0.0), seek_mode=seek_mode)
 
 
 def on_delete_selected_clip(
@@ -1018,6 +1137,7 @@ def build_ui() -> gr.Blocks:
     )
     initial_dl_dir = load_saved_download_dir()
     init_videos, init_audios = list_media_in_folder(initial_dl_dir)
+    saved_audio = load_audio_settings()
 
     with gr.Blocks(title="AutoClip AI — Загрузка и Авто-монтаж") as demo:
         gr.HTML(f"<style>{CUSTOM_CSS}</style>")
@@ -1028,6 +1148,7 @@ def build_ui() -> gr.Blocks:
         state_music_analysis = gr.State(None)
         state_undo_stack = gr.State([])
         state_selected_clip_id = gr.State(-1)
+        state_buf_offset = gr.State(0.0)
         state_preview_frame = gr.State(None)
         state_frame_shape = gr.State((1080, 1920))
         state_sidebar_open = gr.State(False)
@@ -1101,11 +1222,11 @@ def build_ui() -> gr.Blocks:
 
             gr.Markdown("---")
 
-            gr.HTML(_tip("🔊 Звук и разнообразие кадров", "Speech Guard не режет слова на полуслове (без музыки). Дедупликация не даёт повторять похожие сцены."))
-            speech_guard_cb = gr.Checkbox(value=True, label="Speech Guard (не обрывать фразы)")
-            keep_orig_audio_cb = gr.Checkbox(value=True, label="Оставлять тихий оригинал звука под музыкой")
-            orig_audio_vol_sl = gr.Slider(0.0, 0.6, value=DEFAULT_ORIG_AUDIO_MIX, step=0.05, label="Громкость оригинала под музыкой")
-            dedup_sl = gr.Slider(0.75, 0.99, value=0.88, step=0.01, label="Порог повторов (ниже = разнообразнее)")
+            gr.HTML(_tip("🔊 Звук и разнообразие кадров", "Настройки звука сохраняются автоматически — не нужно выставлять их заново при каждом запуске."))
+            speech_guard_cb = gr.Checkbox(value=bool(saved_audio["speech_guard"]), label="Speech Guard (не обрывать фразы)")
+            keep_orig_audio_cb = gr.Checkbox(value=bool(saved_audio["keep_orig_audio"]), label="Оставлять тихий оригинал звука под музыкой")
+            orig_audio_vol_sl = gr.Slider(0.0, 0.6, value=float(saved_audio["orig_audio_vol"]), step=0.05, label="Громкость оригинала под музыкой")
+            dedup_sl = gr.Slider(0.75, 0.99, value=float(saved_audio["dedup_threshold"]), step=0.01, label="Порог повторов (ниже = разнообразнее)")
 
         # === TOP HEADER ===
         with gr.Row():
@@ -1316,9 +1437,11 @@ def build_ui() -> gr.Blocks:
                                     elem_id="btn-undo-clip",
                                 )
                         with gr.Column(scale=2):
-                            clip_inspector_md = gr.Markdown("👆 Просто **кликните ЛКМ** по любой картинке слева — фрагмент сразу откроется здесь для просмотра и подрезки.")
+                            clip_inspector_md = gr.Markdown("👆 Просто **кликните ЛКМ** по любой картинке слева — фрагмент сразу откроется здесь с авто-повтором и мгновенной подрезкой.")
+                            clip_window_meta_html = gr.HTML("", elem_id="clip-window-meta")
                             clip_preview_video = gr.Video(
-                                label="🎬 Мини-просмотр выбранного момента",
+                                label="🎬 Мини-просмотр выбранного момента (авто-повтор + сохранение громкости)",
+                                elem_id="clip-preview-video",
                                 height=220,
                                 autoplay=True,
                             )
@@ -1331,7 +1454,7 @@ def build_ui() -> gr.Blocks:
                             with gr.Row():
                                 nudge_e_minus = gr.Button("⏪ Конец -1с", size="sm")
                                 nudge_e_plus = gr.Button("⏩ Конец +1с", size="sm")
-                            apply_trim_btn = gr.Button("✅ Применить границы и обновить мини-видео", variant="primary", size="sm")
+                            apply_trim_btn = gr.Button("✅ Сохранить границы сцены в монтаж", variant="primary", size="sm")
 
                     with gr.Accordion("☑️ Список галочек всех сцен", open=False):
                         scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
@@ -1558,16 +1681,26 @@ def build_ui() -> gr.Blocks:
             ],
         )
 
-        # Interactive scene selection, trimming, reordering (←/→/Tab/drag), Delete & Ctrl+Z / Ctrl+Я undo
+        # Persist audio & vector settings automatically on change
+        for a_ctrl in (speech_guard_cb, keep_orig_audio_cb, orig_audio_vol_sl, dedup_sl):
+            a_ctrl.change(
+                fn=save_audio_settings,
+                inputs=[speech_guard_cb, keep_orig_audio_cb, orig_audio_vol_sl, dedup_sl],
+                outputs=[],
+            )
+
+        # Interactive scene selection, instant trimming, reordering (←/→/Tab/drag), Delete & Ctrl+Z / Ctrl+Я undo
         scene_gallery.select(
             fn=on_scene_selected,
             inputs=[state_plan, format_dd, crop_mode_dd, crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl],
             outputs=[
                 state_selected_clip_id,
+                state_buf_offset,
                 clip_preview_video,
                 clip_start_sl,
                 clip_end_sl,
                 clip_inspector_md,
+                clip_window_meta_html,
                 state_preview_frame,
                 capcut_preview_img,
             ],
@@ -1582,25 +1715,36 @@ def build_ui() -> gr.Blocks:
             inputs=[state_plan, state_selected_clip_id, state_undo_stack, state_analyzed_first, state_music_analysis],
             outputs=[state_plan, state_undo_stack, scene_gallery, scene_checkboxes, dynamics_plot, clip_inspector_md],
         )
+        # Instant zero-reencode seek: Start edits jump to Start, End edits jump to End-5s!
+        clip_start_sl.release(
+            fn=lambda s, e, off: _clip_window_meta_html(s, max(s + 0.4, e), off, "start"),
+            inputs=[clip_start_sl, clip_end_sl, state_buf_offset],
+            outputs=[clip_window_meta_html],
+        )
+        clip_end_sl.release(
+            fn=lambda s, e, off: _clip_window_meta_html(s, max(s + 0.4, e), off, "end"),
+            inputs=[clip_start_sl, clip_end_sl, state_buf_offset],
+            outputs=[clip_window_meta_html],
+        )
         nudge_s_minus.click(
-            fn=lambda s, e: on_nudge_trim(s, e, -1.0, 0.0),
-            inputs=[clip_start_sl, clip_end_sl],
-            outputs=[clip_start_sl, clip_end_sl],
+            fn=lambda s, e, off: on_nudge_trim(s, e, -1.0, 0.0, off),
+            inputs=[clip_start_sl, clip_end_sl, state_buf_offset],
+            outputs=[clip_start_sl, clip_end_sl, clip_window_meta_html],
         )
         nudge_s_plus.click(
-            fn=lambda s, e: on_nudge_trim(s, e, 1.0, 0.0),
-            inputs=[clip_start_sl, clip_end_sl],
-            outputs=[clip_start_sl, clip_end_sl],
+            fn=lambda s, e, off: on_nudge_trim(s, e, 1.0, 0.0, off),
+            inputs=[clip_start_sl, clip_end_sl, state_buf_offset],
+            outputs=[clip_start_sl, clip_end_sl, clip_window_meta_html],
         )
         nudge_e_minus.click(
-            fn=lambda s, e: on_nudge_trim(s, e, 0.0, -1.0),
-            inputs=[clip_start_sl, clip_end_sl],
-            outputs=[clip_start_sl, clip_end_sl],
+            fn=lambda s, e, off: on_nudge_trim(s, e, 0.0, -1.0, off),
+            inputs=[clip_start_sl, clip_end_sl, state_buf_offset],
+            outputs=[clip_start_sl, clip_end_sl, clip_window_meta_html],
         )
         nudge_e_plus.click(
-            fn=lambda s, e: on_nudge_trim(s, e, 0.0, 1.0),
-            inputs=[clip_start_sl, clip_end_sl],
-            outputs=[clip_start_sl, clip_end_sl],
+            fn=lambda s, e, off: on_nudge_trim(s, e, 0.0, 1.0, off),
+            inputs=[clip_start_sl, clip_end_sl, state_buf_offset],
+            outputs=[clip_start_sl, clip_end_sl, clip_window_meta_html],
         )
         apply_trim_btn.click(
             fn=on_apply_clip_trim,
@@ -1612,15 +1756,17 @@ def build_ui() -> gr.Blocks:
                 state_undo_stack,
                 state_analyzed_first,
                 state_music_analysis,
+                split_multi_cb,
+                max_batch_sl,
             ],
             outputs=[
                 state_plan,
                 state_undo_stack,
-                clip_preview_video,
                 scene_gallery,
                 scene_checkboxes,
                 dynamics_plot,
                 clip_inspector_md,
+                plan_summary_md,
             ],
         )
         delete_clip_btn.click(

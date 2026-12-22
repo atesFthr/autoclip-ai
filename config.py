@@ -78,6 +78,48 @@ def get_output_dir() -> Path:
     return d
 
 
+def load_audio_settings() -> Dict[str, object]:
+    """Load persisted audio & vector settings from user_settings.json."""
+    defaults: Dict[str, object] = {
+        "speech_guard": True,
+        "keep_orig_audio": True,
+        "orig_audio_vol": DEFAULT_ORIG_AUDIO_MIX,
+        "dedup_threshold": DEDUP_COSINE_THRESHOLD,
+    }
+    if not SETTINGS_PATH.exists():
+        return defaults
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        saved = data.get("audio_settings")
+        if isinstance(saved, dict):
+            defaults.update(saved)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_audio_settings(
+    speech_guard: bool,
+    keep_orig_audio: bool,
+    orig_audio_vol: float,
+    dedup_threshold: float,
+) -> None:
+    """Persist audio & vector settings so user doesn't have to reconfigure on restart."""
+    data: Dict[str, object] = {}
+    if SETTINGS_PATH.exists():
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    data["audio_settings"] = {
+        "speech_guard": bool(speech_guard),
+        "keep_orig_audio": bool(keep_orig_audio),
+        "orig_audio_vol": float(orig_audio_vol),
+        "dedup_threshold": float(dedup_threshold),
+    }
+    SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 @dataclass(frozen=True)
 class FormatPreset:
     name: str
