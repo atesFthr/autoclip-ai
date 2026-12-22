@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from config import CACHE_DIR
+from config import get_cache_dir
 
 
 @dataclass
@@ -197,7 +197,7 @@ def make_cache_key(
     stat = p.stat()
     raw = f"{p.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{ranges}|{extra}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-    return CACHE_DIR / f"analysis_{digest}.npz"
+    return get_cache_dir() / f"analysis_{digest}.npz"
 
 
 def format_time(seconds: float) -> str:

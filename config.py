@@ -1,15 +1,81 @@
 """Configuration presets and constants for AutoClip AI."""
 
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
+SETTINGS_PATH = BASE_DIR / "user_settings.json"
 CACHE_DIR = BASE_DIR / ".cache"
 OUTPUT_DIR = BASE_DIR / "outputs"
 
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+REFERENCE_SUBFOLDERS: Dict[str, str] = {
+    "Аниме / OVA 80–90х (references/anime_ova)": "references/anime_ova",
+    "YouTube исходники (references/youtube_clips)": "references/youtube_clips",
+    "Музыка для клипов (references/music)": "references/music",
+    "Общая папка референсов (references/inbox)": "references/inbox",
+}
+
+
+def get_storage_root() -> Path:
+    """Return user's chosen storage root (e.g. F:/монтаж) or BASE_DIR if not set."""
+    if SETTINGS_PATH.exists():
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            raw = str(data.get("storage_root") or "").strip()
+            if raw:
+                p = Path(raw)
+                # Ensure drive/anchor exists before using it (safe on CI/other machines)
+                if p.anchor and Path(p.anchor).exists():
+                    return p
+        except Exception:
+            pass
+    return BASE_DIR
+
+
+def ensure_storage_structure(root: Path) -> Dict[str, Path]:
+    """Create all standard workspace subfolders (references/*, outputs, .cache) inside root."""
+    root = Path(root).expanduser().resolve()
+    paths: Dict[str, Path] = {
+        "root": root,
+        "outputs": root / "outputs",
+        "cache": root / ".cache",
+    }
+    for label, rel in REFERENCE_SUBFOLDERS.items():
+        paths[label] = root / rel
+
+    for p in paths.values():
+        p.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def set_storage_root(root_path: str | Path) -> Dict[str, Path]:
+    """Persist storage root in user_settings.json and immediately create all subfolders."""
+    root = Path(root_path).expanduser().resolve()
+    created = ensure_storage_structure(root)
+
+    data: Dict[str, object] = {}
+    if SETTINGS_PATH.exists():
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    data["storage_root"] = str(root)
+    SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return created
+
+
+def get_cache_dir() -> Path:
+    d = get_storage_root() / ".cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_output_dir() -> Path:
+    d = get_storage_root() / "outputs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 @dataclass(frozen=True)

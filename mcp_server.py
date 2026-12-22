@@ -19,12 +19,12 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
-from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
+from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, get_output_dir
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
 from core.downloader import (
-    DEFAULT_FOLDER_PRESETS,
     DownloadConfig,
     download_batch,
+    get_folder_presets,
     load_saved_download_dir,
 )
 from core.matcher import build_edit_plan
@@ -88,7 +88,7 @@ def autoclip_list_presets() -> Dict[str, Any]:
             "AI Апскейл (Real-ESRGAN Vulkan)",
         ],
         "realesrgan_vulkan_ready": find_realesrgan_exe() is not None,
-        "default_reference_folders": {k: str(v.resolve()) for k, v in DEFAULT_FOLDER_PRESETS.items()},
+        "default_reference_folders": {k: str(v.resolve()) for k, v in get_folder_presets().items()},
         "hardware_encoder": detect_best_h264_encoder("auto"),
         "vector_backend": _get_vector_engine().backend,
     }
@@ -188,7 +188,7 @@ def autoclip_analyze_music(
     max_slot_sec: float = 3.5,
 ) -> Dict[str, Any]:
     """Analyze 1 or more music tracks (auto-playlist/loop) for BPM, energy phases, and beat-synced slots."""
-    out_wav = OUTPUT_DIR / f"_mcp_music_{int(time.time())}.wav"
+    out_wav = get_output_dir() / f"_mcp_music_{int(time.time())}.wav"
     prepare_music_track(music_paths, target_duration=float(target_duration), out_wav_path=out_wav)
     ma = analyze_music(
         str(out_wav),
@@ -262,7 +262,7 @@ def autoclip_create_clip(
     music_analysis: Optional[MusicAnalysis] = None
     if music_paths:
         preset = FORMAT_PRESETS.get(format_name, FORMAT_PRESETS["Shorts / Reels (9:16)"])
-        prepared_wav = OUTPUT_DIR / f"_mcp_music_{int(time.time())}.wav"
+        prepared_wav = get_output_dir() / f"_mcp_music_{int(time.time())}.wav"
         prepare_music_track(music_paths, target_duration=float(target_duration), out_wav_path=prepared_wav)
         music_analysis = analyze_music(
             str(prepared_wav),
@@ -297,7 +297,7 @@ def autoclip_create_clip(
         strength=float(anime_strength),
     )
 
-    out_file = Path(output_path) if output_path else (OUTPUT_DIR / f"autoclip_mcp_{int(time.time())}.mp4")
+    out_file = Path(output_path) if output_path else (get_output_dir() / f"autoclip_mcp_{int(time.time())}.mp4")
     render_edit_plan(
         plan=plan,
         output_path=out_file,

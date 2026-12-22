@@ -11,15 +11,22 @@ import gradio as gr
 import matplotlib
 import matplotlib.pyplot as plt
 
-from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
+from config import (
+    DEFAULT_ORIG_AUDIO_MIX,
+    FORMAT_PRESETS,
+    REFERENCE_SUBFOLDERS,
+    get_output_dir,
+    get_storage_root,
+    set_storage_root,
+)
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
 from core.downloader import (
-    DEFAULT_FOLDER_PRESETS,
     QUALITY_PRESETS,
     DownloadConfig,
     DownloaderError,
     download_batch,
     fetch_media_info,
+    get_folder_presets,
     list_media_in_folder,
     load_saved_download_dir,
     parse_urls_from_text,
@@ -123,9 +130,10 @@ def _extract_file_paths(files_input) -> List[str]:
 # ========================= DOWNLOADER WORKSPACE HANDLERS =========================
 
 def on_folder_preset_change(preset_label: str):
-    target = DEFAULT_FOLDER_PRESETS.get(preset_label)
+    presets = get_folder_presets()
+    target = presets.get(preset_label)
     if target is None:
-        return gr.update(), gr.update(), gr.update()
+        return gr.update(), gr.update(), gr.update(), gr.update()
     target.mkdir(parents=True, exist_ok=True)
     path_str = str(target.resolve())
     save_download_dir(path_str)
@@ -134,19 +142,30 @@ def on_folder_preset_change(preset_label: str):
         path_str,
         gr.update(choices=videos, value=videos[:1]),
         gr.update(choices=audios, value=audios[:1]),
+        f"Активная папка сохранения: `{path_str}`",
     )
 
 
-def on_pick_folder(current_dir: str):
+def on_pick_folder(current_dir: str, current_preset: str):
     chosen = pick_folder_dialog(current_dir)
     if not chosen:
-        return current_dir, gr.update(), gr.update()
-    save_download_dir(chosen)
-    videos, audios = list_media_in_folder(chosen)
+        return current_dir, gr.update(), gr.update(), gr.update()
+    created = set_storage_root(chosen)
+    target = created.get(current_preset) or created.get(list(REFERENCE_SUBFOLDERS.keys())[0])
+    target_str = str(target.resolve())
+    save_download_dir(target_str)
+    videos, audios = list_media_in_folder(target_str)
+    msg = (
+        f"✅ Базовая папка хранилища изменена на `{created['root']}`.\n"
+        f"Автоматически созданы подпапки: `references/anime_ova`, `references/youtube_clips`, "
+        f"`references/music`, `references/inbox`, `outputs` (готовые видео) и `.cache` (кэш векторов) — "
+        f"системный диск C: больше не засоряется!"
+    )
     return (
-        chosen,
+        target_str,
         gr.update(choices=videos, value=videos[:1]),
         gr.update(choices=audios, value=audios[:1]),
+        msg,
     )
 
 
@@ -384,7 +403,7 @@ def run_analysis_and_plan(
     if m_paths:
         progress(0.80, desc="Анализ музыки (BPM, биты, динамика)...")
         preset = FORMAT_PRESETS[format_key]
-        prepared_wav = OUTPUT_DIR / f"_music_mix_{int(time.time())}.wav"
+        prepared_wav = get_output_dir() / f"_music_mix_{int(time.time())}.wav"
         prepare_music_track(m_paths, target_duration=float(target_duration), out_wav_path=prepared_wav)
         music_analysis = analyze_music(
             str(prepared_wav),
@@ -481,7 +500,7 @@ def run_final_render(
     )
 
     out_name = f"autoclip_{int(time.time())}.mp4"
-    out_path = OUTPUT_DIR / out_name
+    out_path = get_output_dir() / out_name
 
     def _cb(frac: float, msg: str):
         progress(frac, desc=msg)
@@ -626,12 +645,12 @@ def build_ui() -> gr.Blocks:
                             label="Cookies браузера (если видео 18+)",
                         )
 
-                gr.HTML(_tip("Куда сохранять референсы", "Выберите готовую папку по умолчанию или нажмите «Выбрать папку на ПК», чтобы указать любую свою папку."))
+                gr.HTML(_tip("Куда сохранять референсы и готовые видео", "Нажмите «Выбрать папку на ПК» (например, F:/монтаж) — программа сама создаст внутри все подпапки (references/*, outputs, .cache), чтобы не забивать диск C:."))
                 with gr.Row():
                     dl_preset_dd = gr.Dropdown(
-                        choices=list(DEFAULT_FOLDER_PRESETS.keys()),
-                        value=list(DEFAULT_FOLDER_PRESETS.keys())[0],
-                        label="Папки по умолчанию",
+                        choices=list(REFERENCE_SUBFOLDERS.keys()),
+                        value=list(REFERENCE_SUBFOLDERS.keys())[0],
+                        label="Подпапка (внутри выбранного хранилища)",
                         scale=2,
                     )
                     dl_folder_tb = gr.Textbox(
@@ -756,12 +775,12 @@ def build_ui() -> gr.Blocks:
         dl_preset_dd.change(
             fn=on_folder_preset_change,
             inputs=[dl_preset_dd],
-            outputs=[dl_folder_tb, dl_videos_cb, dl_audios_cb],
+            outputs=[dl_folder_tb, dl_videos_cb, dl_audios_cb, dl_status_md],
         )
         dl_pick_btn.click(
             fn=on_pick_folder,
-            inputs=[dl_folder_tb],
-            outputs=[dl_folder_tb, dl_videos_cb, dl_audios_cb],
+            inputs=[dl_folder_tb, dl_preset_dd],
+            outputs=[dl_folder_tb, dl_videos_cb, dl_audios_cb, dl_status_md],
         )
         dl_refresh_btn.click(
             fn=on_refresh_folder,

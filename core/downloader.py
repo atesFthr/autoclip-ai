@@ -9,18 +9,24 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yt_dlp
 
-from config import BASE_DIR
+from config import (
+    BASE_DIR,
+    REFERENCE_SUBFOLDERS,
+    SETTINGS_PATH,
+    ensure_storage_structure,
+    get_storage_root,
+    set_storage_root,
+)
 from core.media_utils import get_ffmpeg_exe
 
-REFERENCES_DIR = BASE_DIR / "references"
-SETTINGS_PATH = BASE_DIR / "user_settings.json"
 
-DEFAULT_FOLDER_PRESETS: Dict[str, Path] = {
-    "Аниме / OVA 80–90х (references/anime_ova)": REFERENCES_DIR / "anime_ova",
-    "YouTube исходники (references/youtube_clips)": REFERENCES_DIR / "youtube_clips",
-    "Музыка для клипов (references/music)": REFERENCES_DIR / "music",
-    "Общая папка референсов (references/inbox)": REFERENCES_DIR / "inbox",
-}
+def get_folder_presets(root: Optional[Path] = None) -> Dict[str, Path]:
+    """Build default reference subfolder paths inside the active storage root (e.g. F:/монтаж)."""
+    base = Path(root) if root is not None else get_storage_root()
+    return {label: base / rel for label, rel in REFERENCE_SUBFOLDERS.items()}
+
+
+DEFAULT_FOLDER_PRESETS: Dict[str, Path] = get_folder_presets()
 
 QUALITY_PRESETS: Dict[str, Dict[str, str]] = {
     "1080p": {
@@ -56,7 +62,7 @@ class DownloaderError(Exception):
 @dataclass
 class DownloadConfig:
     urls: List[str]
-    output_dir: Path = field(default_factory=lambda: REFERENCES_DIR / "anime_ova")
+    output_dir: Path = field(default_factory=lambda: get_storage_root() / "references" / "anime_ova")
     quality: str = "1080p"
     playlist_mode: str = "single"  # "single" | "all"
     cookies_from_browser: Optional[str] = None
@@ -70,14 +76,21 @@ class BatchDownloadResult:
 
 
 def load_saved_download_dir() -> str:
-    """Return last user-selected download folder or default anime_ova preset."""
-    default_dir = str((REFERENCES_DIR / "anime_ova").resolve())
+    """Return last user-selected download folder or default anime_ova subfolder inside storage root."""
+    root = get_storage_root()
+    ensure_storage_structure(root)
+    default_dir = str((root / "references" / "anime_ova").resolve())
     if not SETTINGS_PATH.exists():
         return default_dir
     try:
         data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
         val = str(data.get("download_dir", "")).strip()
-        return val if val else default_dir
+        if val:
+            p = Path(val)
+            if p.anchor and Path(p.anchor).exists():
+                p.mkdir(parents=True, exist_ok=True)
+                return str(p.resolve())
+        return default_dir
     except Exception:
         return default_dir
 
@@ -104,8 +117,8 @@ def pick_folder_dialog(initial_dir: Optional[str] = None) -> Optional[str]:
         root.withdraw()
         root.attributes("-topmost", True)
         chosen = filedialog.askdirectory(
-            title="Выберите папку для сохранения референсов",
-            initialdir=initial_dir or str(REFERENCES_DIR),
+            title="Выберите базовую папку хранилища (например, F:/монтаж)",
+            initialdir=initial_dir or str(get_storage_root()),
         )
         root.destroy()
         return chosen if chosen else None

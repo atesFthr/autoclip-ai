@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
+from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, get_output_dir
 from core.anime_enhancer import (
     AnimeEnhanceConfig,
     build_anime_restore_filters,
@@ -56,7 +56,7 @@ def render_edit_plan(
             first_info.has_audio,
         )
 
-    with tempfile.TemporaryDirectory(dir=str(OUTPUT_DIR)) as tmpdir:
+    with tempfile.TemporaryDirectory(dir=str(get_output_dir())) as tmpdir:
         tmp = Path(tmpdir)
         part_files: List[Path] = []
 
