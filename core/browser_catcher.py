@@ -9,7 +9,9 @@ them cleanly into the user's reference folder (e.g. F:/монтаж/references/a
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -18,10 +20,41 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+import requests
 import yt_dlp
 
 from config import get_storage_root
 from core.media_utils import format_time, get_ffmpeg_exe, probe_video
+
+CDP_PORT = 9222
+CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
+
+
+def find_real_browser_exe() -> Optional[Tuple[str, Path]]:
+    """Locate real installed Google Chrome or Microsoft Edge binary."""
+    candidates = [
+        ("chrome", Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe"),
+        ("chrome", Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe"),
+        ("chrome", Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe"),
+        ("msedge", Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe"),
+        ("msedge", Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe"),
+    ]
+    for name, path in candidates:
+        if path.is_file():
+            return name, path
+    for name in ("chrome", "google-chrome", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return name, Path(found)
+    return None
+
+
+def _is_cdp_ready(timeout: float = 0.5) -> bool:
+    try:
+        r = requests.get(f"{CDP_URL}/json/version", timeout=timeout)
+        return r.ok
+    except Exception:
+        return False
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _EXTINF_RE = re.compile(r"#EXTINF:([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
@@ -126,6 +159,7 @@ class BrowserStreamCatcher:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._browser_proc: Optional[subprocess.Popen] = None
         self._stop_event = threading.Event()
         self._nav_queue: List[str] = []
         self._captured: List[CapturedStream] = []
@@ -181,9 +215,15 @@ class BrowserStreamCatcher:
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5.0)
+        if self._browser_proc and self._browser_proc.poll() is None:
+            try:
+                self._browser_proc.terminate()
+            except Exception:
+                pass
+        self._browser_proc = None
         self._running = False
         with self._lock:
-            self._status = "Окно браузера закрыто."
+            self._status = "Окно браузера закрыто (сессия и Google-аккаунт сохранены в профиле)."
         return self._status
 
     def _run_browser_loop(self, initial_url: str) -> None:
@@ -200,40 +240,64 @@ class BrowserStreamCatcher:
 
         self._running = True
         with self._lock:
-            self._status = "Запускаю видимое окно браузера..."
+            self._status = "Запускаю настоящий Chrome с постоянным профилем..."
+
+        browser_info = find_real_browser_exe()
+        used_channel = browser_info[0] if browser_info else "chromium"
+
+        # Launch REAL Chrome/Edge directly (no --enable-automation flag -> Google Login & full codecs work!)
+        if not _is_cdp_ready() and browser_info is not None:
+            _, exe_path = browser_info
+            cmd = [
+                str(exe_path),
+                f"--remote-debugging-port={CDP_PORT}",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                initial_url,
+            ]
+            try:
+                self._browser_proc = subprocess.Popen(cmd)
+            except Exception as exc:
+                with self._lock:
+                    self._status = f"Не удалось запустить {exe_path.name}: {exc}"
+                    self._running = False
+                return
+
+            # Wait up to 12s for Chrome CDP port to come online
+            deadline = time.time() + 12.0
+            while time.time() < deadline and not self._stop_event.is_set():
+                if _is_cdp_ready(timeout=0.5):
+                    break
+                time.sleep(0.4)
 
         try:
             with sync_playwright() as p:
+                browser = None
                 context = None
-                last_err = None
-                # Prefer user's already-installed Chrome or Edge (zero extra browser download!)
-                used_channel = "chromium"
-                for channel in ("chrome", "msedge", None):
-                    try:
-                        kwargs = {
-                            "user_data_dir": str(profile_dir),
-                            "headless": False,
-                            "viewport": None,
-                        }
-                        if channel:
-                            kwargs["channel"] = channel
-                        context = p.chromium.launch_persistent_context(**kwargs)
-                        used_channel = channel or "chromium"
-                        break
-                    except Exception as exc:
-                        last_err = exc
-                        continue
+                via_cdp = False
 
-                if context is None:
-                    with self._lock:
-                        self._status = (
-                            f"Не удалось запустить браузер ({last_err}). "
-                            "Убедитесь, что установлен Chrome/Edge или выполните: playwright install chromium"
-                        )
-                        self._running = False
-                    return
+                if _is_cdp_ready(timeout=1.0):
+                    browser = p.chromium.connect_over_cdp(CDP_URL)
+                    context = browser.contexts[0] if browser.contexts else browser.new_context()
+                    via_cdp = True
+                else:
+                    # Fallback if no system Chrome/Edge found
+                    context = p.chromium.launch_persistent_context(
+                        user_data_dir=str(profile_dir),
+                        headless=False,
+                        viewport=None,
+                    )
+                    used_channel = "chromium"
+
+                attached_pages: set[int] = set()
 
                 def _attach_page(pg) -> None:
+                    pid = id(pg)
+                    if pid in attached_pages:
+                        return
+                    attached_pages.add(pid)
+
                     def _on_response(resp) -> None:
                         req = resp.request
                         stream_type = is_valid_media_stream_url(req.url)
@@ -283,31 +347,37 @@ class BrowserStreamCatcher:
                             )
                             self._captured.append(st_obj)
                             self._status = (
-                                f"Браузер ({used_channel}) | Поймано потоков: {len(self._captured)} "
-                                f"(последний: {st_obj.display_label})"
+                                f"Настоящий {used_channel} (профиль сохранён) | "
+                                f"Поймано потоков: {len(self._captured)} (последний: {st_obj.display_label})"
                             )
 
                     pg.on("response", _on_response)
 
                 context.on("page", _attach_page)
-                page = context.pages[0] if context.pages else context.new_page()
-                _attach_page(page)
+                for existing_pg in list(context.pages):
+                    _attach_page(existing_pg)
+
+                if not context.pages:
+                    pg = context.new_page()
+                    _attach_page(pg)
+                    try:
+                        pg.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
+                    except Exception:
+                        pass
 
                 with self._lock:
                     self._status = (
-                        "Браузер открыт! Выберите серию, при необходимости пройдите проверку и нажмите Play — "
-                        "видеопотоки появятся в списке автоматически."
+                        f"Открыт настоящий **{used_channel}** (профиль в `{profile_dir}`). "
+                        "Вы можете войти в Google-аккаунт (сессия сохранится!), выбрать серию и нажать Play — "
+                        "видеопотоки поймаются автоматически."
                     )
 
-                try:
-                    page.goto(initial_url, wait_until="domcontentloaded", timeout=30000)
-                except Exception:
-                    pass
-
-                # Keep browser alive while user interacts and plays episodes
                 while not self._stop_event.is_set():
                     if not context.pages:
                         break
+                    for existing_pg in list(context.pages):
+                        _attach_page(existing_pg)
+
                     nav_target = None
                     with self._lock:
                         if self._nav_queue:
@@ -323,10 +393,16 @@ class BrowserStreamCatcher:
                     except Exception:
                         break
 
-                try:
-                    context.close()
-                except Exception:
-                    pass
+                if not via_cdp:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                elif browser is not None:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
         except Exception as exc:
             with self._lock:
                 self._status = f"Ошибка браузера: {exc}"
