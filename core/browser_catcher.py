@@ -10,6 +10,7 @@ them cleanly into the user's reference folder (e.g. F:/монтаж/references/a
 from __future__ import annotations
 
 import re
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ import yt_dlp
 
 from config import get_storage_root
 from core.media_utils import get_ffmpeg_exe
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 _AD_HOST_FRAGMENTS = (
     "doubleclick",
@@ -47,6 +50,8 @@ class CapturedStream:
     page_title: str
     stream_type: str  # "HLS (.m3u8)" | "DASH (.mpd)" | "MP4"
     captured_at: float
+    origin: str = ""
+    cookie: str = ""
 
     @property
     def display_label(self) -> str:
@@ -202,6 +207,8 @@ class BrowserStreamCatcher:
                             return
                         headers = req.headers or {}
                         referer = headers.get("referer") or pg.url or ""
+                        origin = headers.get("origin") or ""
+                        cookie = headers.get("cookie") or ""
                         ua = headers.get("user-agent") or ""
                         try:
                             title = pg.title() or "anime_video"
@@ -222,6 +229,8 @@ class BrowserStreamCatcher:
                                     page_title=title,
                                     stream_type=stream_type,
                                     captured_at=time.time(),
+                                    origin=origin,
+                                    cookie=cookie,
                                 )
                             )
                             self._status = f"Поймано потоков: {len(self._captured)} (последний: #{idx} {stream_type})"
@@ -303,41 +312,68 @@ def download_captured_streams(
                 frac = (dl / tot) if tot > 0 else 0.0
                 progress_cb(((i - 1) + frac) / max(1, total), f"Скачивание серии {i}/{total} ({frac * 100:.0f}%)...")
 
-        headers: Dict[str, str] = {}
+        headers: Dict[str, str] = {"Accept": "*/*"}
         if st.referer:
             headers["Referer"] = st.referer
+        if st.origin:
+            headers["Origin"] = st.origin
+        elif st.referer:
+            parsed_ref = urlparse(st.referer)
+            if parsed_ref.scheme and parsed_ref.netloc:
+                headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
         if st.user_agent:
             headers["User-Agent"] = st.user_agent
+        if st.cookie:
+            headers["Cookie"] = st.cookie
 
-        opts = {
-            "format": "bestvideo+bestaudio/best",
-            "outtmpl": str(out_file),
-            "merge_output_format": "mp4",
-            "ffmpeg_location": ffmpeg_path,
-            "http_headers": headers,
-            "retries": 5,
-            "fragment_retries": 5,
-            "concurrent_fragment_downloads": 4,
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
-            "progress_hooks": [_hook],
-        }
-
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([st.url])
-            if out_file.exists() and out_file.stat().st_size > 0:
+        # 1) For HLS (.m3u8), try direct FFmpeg stream copy first (avoids yt-dlp generic timeout on anime CDNs!)
+        downloaded_ok = False
+        last_error = ""
+        if st.stream_type == "HLS (.m3u8)":
+            if progress_cb:
+                progress_cb((i - 1) / max(1, total), f"Скачивание HLS через FFmpeg ({i}/{total})...")
+            ok_ff, err_ff = _download_hls_with_ffmpeg(ffmpeg_path, st.url, out_file, headers)
+            if ok_ff:
                 succeeded.append(out_file)
+                downloaded_ok = True
             else:
-                # yt-dlp may append extension
-                candidates = list(output_dir.glob(f"{out_file.stem}.*"))
-                if candidates:
-                    succeeded.append(candidates[0])
+                last_error = err_ff
+
+        # 2) Fallback (or primary for MP4/DASH): yt-dlp with IPv4, 60s timeout & full headers
+        if not downloaded_ok:
+            opts = {
+                "format": "bestvideo+bestaudio/best",
+                "outtmpl": str(out_file),
+                "merge_output_format": "mp4",
+                "ffmpeg_location": ffmpeg_path,
+                "http_headers": headers,
+                "socket_timeout": 60,
+                "source_address": "0.0.0.0",
+                "retries": 5,
+                "fragment_retries": 5,
+                "concurrent_fragment_downloads": 4,
+                "quiet": True,
+                "no_warnings": True,
+                "noprogress": True,
+                "progress_hooks": [_hook],
+            }
+
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([st.url])
+                if out_file.exists() and out_file.stat().st_size > 0:
+                    succeeded.append(out_file)
                 else:
-                    failed.append((st.display_label, "Файл не был создан (возможно, истёк токен ссылки)."))
-        except Exception as exc:
-            failed.append((st.display_label, str(exc)))
+                    candidates = list(output_dir.glob(f"{out_file.stem}.*"))
+                    if candidates:
+                        succeeded.append(candidates[0])
+                    else:
+                        failed.append((st.display_label, "Файл не был создан (возможно, истёк токен ссылки — перезапустите серию в браузере)."))
+            except Exception as exc:
+                clean_err = _ANSI_RE.sub("", str(exc)).strip()
+                if last_error:
+                    clean_err = f"{clean_err} | FFmpeg: {last_error}"
+                failed.append((st.display_label, clean_err))
 
         # Gentle pause between episodes to avoid CDN 429 rate limiting
         if i < total:
@@ -346,3 +382,47 @@ def download_captured_streams(
     if progress_cb:
         progress_cb(1.0, f"Готово: скачано {len(succeeded)}/{total}")
     return succeeded, failed
+
+
+def _download_hls_with_ffmpeg(
+    ffmpeg_path: str,
+    m3u8_url: str,
+    out_file: Path,
+    headers: Dict[str, str],
+) -> Tuple[bool, str]:
+    """Download an HLS .m3u8 stream directly with FFmpeg (fast remux, handles custom anime CDNs)."""
+    header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    cmd = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-rw_timeout",
+        "30000000",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+        "-headers",
+        header_lines,
+        "-i",
+        m3u8_url,
+        "-c",
+        "copy",
+        "-bsf:a",
+        "aac_adtstoasc",
+        "-movflags",
+        "+faststart",
+        str(out_file),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
+        if res.returncode == 0 and out_file.exists() and out_file.stat().st_size > 10000:
+            return True, ""
+        err = (res.stderr or "").strip()[-300:]
+        return False, err or f"exit code {res.returncode}"
+    except Exception as exc:
+        return False, str(exc)
