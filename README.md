@@ -22,6 +22,30 @@
 - **Speech Guard (VAD):** при монтаже без музыки автоматически сдвигает склейки к ближайшим паузам речи, чтобы не обрывать слова.
 - **Удаление/маскировка водяных знаков:** выделение 1 или нескольких областей кистью прямо на кадре в UI (`FFmpeg delogo`, лёгкий кроп/зум, мягкое размытие, свой логотип поверх, OpenCV Telea Inpainting с трекингом «прыгающего» водяного знака).
 - **Кэширование `.npz` и аппаратный рендер:** автоматический выбор `h264_amf` (AMD) / `h264_nvenc` (NVIDIA) / `h264_qsv` (Intel) / `libx264` (CPU).
+- **MCP-сервер для AI-агентов (`mcp_server.py`):** подключение напрямую к Antigravity, Claude Code, Cursor, Claude Desktop, Cline и другим агентам по протоколу Model Context Protocol (stdio).
+
+## 🤖 Подключение как MCP-сервер для AI-агентов
+
+Агенты могут вызывать локальный монтаж напрямую (без загрузки видео в LLM и траты токенов):
+
+- `autoclip_list_presets` — список форматов, режимов и доступного аппаратного энкодера.
+- `autoclip_probe_video` — метаданные видео (разрешение, FPS, длительность, звук).
+- `autoclip_analyze_video` — локальный векторный анализ в указанных диапазонах и возврат топ-пиков динамики.
+- `autoclip_analyze_music` — анализ BPM, фаз (`calm / buildup / drop`) и слотов под бит.
+- `autoclip_create_clip` — полная сборка Shorts (9:16) или 5–15 мин видео (16:9) с музыкой, диапазонами и удалением водяных знаков.
+
+Пример конфигурации MCP (`mcp_config.json` / `claude_desktop_config.json` / Cursor MCP):
+
+```json
+{
+  "mcpServers": {
+    "autoclip-ai": {
+      "command": "C:/path/to/autoclip-ai/.venv/Scripts/python.exe",
+      "args": ["C:/path/to/autoclip-ai/mcp_server.py"]
+    }
+  }
+}
+```
 
 ## 🚀 Быстрый старт (Windows)
 

@@ -166,3 +166,41 @@ def test_all_modes_and_render_with_watermark(synthetic_media, tmp_path):
         music=None,
     )
     assert len(plan_digest.clips) >= 1
+
+
+def test_mcp_server_tools(synthetic_media, tmp_path):
+    from mcp_server import (
+        autoclip_analyze_video,
+        autoclip_create_clip,
+        autoclip_list_presets,
+        autoclip_probe_video,
+    )
+
+    presets = autoclip_list_presets()
+    assert "Shorts / Reels (9:16)" in presets["formats"]
+    assert len(presets["montage_modes"]) == 3
+
+    info = autoclip_probe_video(str(synthetic_media["video"]))
+    assert info["width"] == 320 and info["height"] == 180
+
+    analysis = autoclip_analyze_video(
+        video_path=str(synthetic_media["video"]),
+        ranges=[[2.0, 10.0]],
+        top_k_peaks=3,
+        use_cache=False,
+    )
+    assert len(analysis["top_peaks"]) >= 1
+
+    out_mcp = tmp_path / "mcp_out.mp4"
+    res = autoclip_create_clip(
+        video_paths=[str(synthetic_media["video"])],
+        output_path=str(out_mcp),
+        music_paths=[str(synthetic_media["music"])],
+        ranges=[[2.0, 10.0]],
+        format_name="Shorts / Reels (9:16)",
+        mode="Пересортица / Клип (Remix)",
+        target_duration=4.5,
+    )
+    assert res["status"] == "ok"
+    assert Path(res["output_path"]).exists()
+    assert res["resolution"] == "1080x1920"
