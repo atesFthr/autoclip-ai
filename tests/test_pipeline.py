@@ -309,3 +309,24 @@ def test_browser_catcher_stream_filtering():
     ]
     picked = select_unique_streams(streams)
     assert [s.index for s in picked] == [4, 5]
+
+
+def test_clip_preview_and_undo_snapshot(synthetic_media, tmp_path):
+    from app import _restore_snapshot, _snapshot_plan
+    from core.media_utils import make_clip_preview
+
+    prev_out = tmp_path / "mini_preview.mp4"
+    built = make_clip_preview(str(synthetic_media["video"]), 4.0, 6.5, prev_out)
+    assert built is not None and built.exists()
+    info = probe_video(str(built))
+    assert info.duration >= 2.0 and info.width <= 640
+
+    ve = VectorEngine(use_openclip=False)
+    av = analyze_video(str(synthetic_media["video"]), vector_engine=ve, use_cache=False, sample_fps=2.0)
+    plan = build_edit_plan([av], mode="Пересортица / Клип (Remix)", format_key="Shorts / Reels (9:16)", target_duration=5.0)
+    snap = _snapshot_plan(plan)
+    orig_start = plan.clips[0].start
+    plan.clips[0].enabled = False
+    plan.clips[0].start = orig_start + 1.0
+    _restore_snapshot(plan, snap)
+    assert plan.clips[0].enabled is True and plan.clips[0].start == orig_start

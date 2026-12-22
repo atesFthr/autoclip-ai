@@ -208,3 +208,48 @@ def format_time(seconds: float) -> str:
     if h > 0:
         return f"{h:02d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+def make_clip_preview(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    out_path: Path,
+) -> Optional[Path]:
+    """Create a fast frame-accurate low-res MP4 preview (<0.5s) for the UI mini-player."""
+    dur = max(0.3, float(end_sec) - float(start_sec))
+    ffmpeg = get_ffmpeg_exe()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{max(0.0, start_sec):.3f}",
+        "-i",
+        str(video_path),
+        "-t",
+        f"{dur:.3f}",
+        "-vf",
+        "scale='min(640,iw)':-2,format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 1000:
+        return out_path
+    return None

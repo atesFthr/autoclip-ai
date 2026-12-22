@@ -43,6 +43,7 @@ from core.media_utils import (
     detect_best_h264_encoder,
     extract_frame_at,
     format_time,
+    make_clip_preview,
     probe_video,
 )
 from core.music_analyzer import MusicAnalysis, analyze_music, prepare_music_track
@@ -110,6 +111,45 @@ CUSTOM_CSS = """
     border-top-color: #111827;
     z-index: 9999;
     pointer-events: none;
+}
+/* Bright outline on selected scene card in the timeline gallery */
+#scene-gallery button.thumbnail-item.selected,
+#scene-gallery .thumbnail-item.selected,
+#scene-gallery button[aria-selected="true"] {
+    outline: 3px solid #3b82f6 !important;
+    outline-offset: 2px !important;
+    box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.35) !important;
+    border-radius: 8px !important;
+}
+"""
+
+HOTKEYS_JS = """
+() => {
+    if (window.__autoclipHotkeysBound) return;
+    window.__autoclipHotkeysBound = true;
+    document.addEventListener("keydown", (e) => {
+        const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "textarea" || (document.activeElement && document.activeElement.isContentEditable)) {
+            return;
+        }
+        // Delete key -> delete currently selected scene
+        if (e.key === "Delete") {
+            const delBtn = document.querySelector("#btn-delete-clip button, #btn-delete-clip");
+            if (delBtn) {
+                e.preventDefault();
+                delBtn.click();
+            }
+            return;
+        }
+        // Ctrl+Z or Ctrl+Я (Russian layout) -> Undo
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.code === "KeyZ" || e.key.toLowerCase() === "z" || e.key.toLowerCase() === "я")) {
+            const undoBtn = document.querySelector("#btn-undo-clip button, #btn-undo-clip");
+            if (undoBtn) {
+                e.preventDefault();
+                undoBtn.click();
+            }
+        }
+    });
 }
 """
 
@@ -437,6 +477,183 @@ def _plot_dynamics(av: AnalyzedVideo, music: Optional[MusicAnalysis], plan: Edit
     return fig
 
 
+def _clip_label(c) -> str:
+    return (
+        f"#{c.clip_id} | {format_time(c.start)}–{format_time(c.end)} "
+        f"({c.duration:.1f}с) | {c.phase} | score {c.score:.2f}"
+    )
+
+
+def _snapshot_plan(plan: EditPlan) -> List[Tuple[int, float, float, bool]]:
+    return [(c.clip_id, float(c.start), float(c.end), bool(c.enabled)) for c in plan.clips]
+
+
+def _restore_snapshot(plan: EditPlan, snap: List[Tuple[int, float, float, bool]]) -> None:
+    by_id = {cid: (s, e, en) for cid, s, e, en in snap}
+    for c in plan.clips:
+        if c.clip_id in by_id:
+            c.start, c.end, c.enabled = by_id[c.clip_id]
+
+
+def _build_gallery_and_choices(plan: EditPlan):
+    gallery_items = []
+    choices = []
+    enabled_clips = [c for c in plan.clips if c.enabled]
+    for c in enabled_clips:
+        mid_t = 0.5 * (c.start + c.end)
+        thumb = extract_frame_at(c.video_path, mid_t)
+        lbl = _clip_label(c)
+        choices.append(lbl)
+        if thumb is not None:
+            gallery_items.append((thumb, lbl))
+    return gallery_items, choices
+
+
+def _render_preview_for_clip(clip) -> Optional[str]:
+    prev_dir = get_output_dir() / "_previews"
+    out_p = prev_dir / f"clip_{clip.clip_id}_{int(clip.start * 10)}_{int(clip.end * 10)}.mp4"
+    if out_p.exists() and out_p.stat().st_size > 1000:
+        return str(out_p)
+    built = make_clip_preview(clip.video_path, clip.start, clip.end, out_p)
+    return str(built) if built else None
+
+
+def on_scene_selected(plan: Optional[EditPlan], evt: gr.SelectData):
+    """When user clicks a scene card: outline it, play its mini-video, and populate Start/End trim controls."""
+    if plan is None or not plan.clips:
+        return -1, None, gr.update(), gr.update(), "Сначала нажмите «1. Найти лучшие сцены»."
+    enabled = [c for c in plan.clips if c.enabled]
+    idx = int(evt.index) if evt and evt.index is not None else -1
+    if idx < 0 or idx >= len(enabled):
+        return -1, None, gr.update(), gr.update(), "Выберите сцену кликом по картинке."
+
+    clip = enabled[idx]
+    vinfo = probe_video(clip.video_path)
+    max_dur = max(clip.end + 1.0, round(vinfo.duration, 1))
+    preview_path = _render_preview_for_clip(clip)
+    info_md = (
+        f"**Выбрана сцена #{clip.clip_id}** (`{Path(clip.video_path).name}`) | "
+        f"`{format_time(clip.start)} — {format_time(clip.end)}` (**{clip.duration:.1f}с**) | "
+        "Нажмите **`Delete`** чтобы удалить сцену, **`Ctrl+Z` / `Ctrl+Я`** чтобы вернуть назад."
+    )
+    return (
+        clip.clip_id,
+        preview_path,
+        gr.update(minimum=0.0, maximum=max_dur, value=round(clip.start, 2), step=0.1),
+        gr.update(minimum=0.0, maximum=max_dur, value=round(clip.end, 2), step=0.1),
+        info_md,
+    )
+
+
+def on_apply_clip_trim(
+    plan: Optional[EditPlan],
+    selected_clip_id: int,
+    new_start: float,
+    new_end: float,
+    undo_stack: List,
+    analyzed_first: Optional[AnalyzedVideo],
+    music_cached: Optional[MusicAnalysis],
+):
+    if plan is None or selected_clip_id < 0:
+        raise gr.Error("Сначала кликните по нужной сцене в галерее!")
+    clip = next((c for c in plan.clips if c.clip_id == selected_clip_id), None)
+    if clip is None:
+        raise gr.Error("Выбранная сцена не найдена.")
+
+    s = max(0.0, float(new_start))
+    e = max(s + 0.4, float(new_end))
+    vinfo = probe_video(clip.video_path)
+    e = min(e, max(s + 0.4, vinfo.duration))
+
+    new_stack = list(undo_stack or []) + [_snapshot_plan(plan)]
+    clip.start = s
+    clip.end = e
+
+    gallery_items, choices = _build_gallery_and_choices(plan)
+    preview_path = _render_preview_for_clip(clip)
+    fig = _plot_dynamics(analyzed_first, music_cached, plan) if analyzed_first is not None else gr.update()
+    info_md = (
+        f"✅ Обновлена сцена **#{clip.clip_id}**: `{format_time(s)} — {format_time(e)}` (**{clip.duration:.1f}с**) | "
+        f"Итого клип: ~**{plan.total_duration:.1f}с**"
+    )
+    return (
+        plan,
+        new_stack,
+        preview_path,
+        gallery_items,
+        gr.update(choices=choices, value=choices),
+        fig,
+        info_md,
+    )
+
+
+def on_nudge_trim(start_val: float, end_val: float, delta_start: float, delta_end: float):
+    ns = max(0.0, round(float(start_val) + delta_start, 2))
+    ne = max(ns + 0.4, round(float(end_val) + delta_end, 2))
+    return ns, ne
+
+
+def on_delete_selected_clip(
+    plan: Optional[EditPlan],
+    selected_clip_id: int,
+    undo_stack: List,
+    analyzed_first: Optional[AnalyzedVideo],
+    music_cached: Optional[MusicAnalysis],
+):
+    if plan is None or selected_clip_id < 0:
+        return plan, undo_stack, -1, None, gr.update(), gr.update(), gr.update(), "Кликните по сцене в галерее, чтобы её удалить."
+
+    clip = next((c for c in plan.clips if c.clip_id == selected_clip_id and c.enabled), None)
+    if clip is None:
+        return plan, undo_stack, -1, None, gr.update(), gr.update(), gr.update(), "Сцена уже удалена."
+
+    new_stack = list(undo_stack or []) + [_snapshot_plan(plan)]
+    clip.enabled = False
+
+    gallery_items, choices = _build_gallery_and_choices(plan)
+    fig = _plot_dynamics(analyzed_first, music_cached, plan) if analyzed_first is not None else gr.update()
+    msg = (
+        f"🗑️ Сцена **#{clip.clip_id}** удалена (осталось **{len(choices)}** сцен, ~**{plan.total_duration:.1f}с**). "
+        "Нажмите **`Ctrl+Z` / `Ctrl+Я`** или кнопку «↩️ Отменить», чтобы вернуть её."
+    )
+    return (
+        plan,
+        new_stack,
+        -1,
+        None,
+        gallery_items,
+        gr.update(choices=choices, value=choices),
+        fig,
+        msg,
+    )
+
+
+def on_undo_clip_edit(
+    plan: Optional[EditPlan],
+    undo_stack: List,
+    analyzed_first: Optional[AnalyzedVideo],
+    music_cached: Optional[MusicAnalysis],
+):
+    if plan is None or not undo_stack:
+        return plan, undo_stack, gr.update(), gr.update(), gr.update(), "Нечего отменять."
+
+    new_stack = list(undo_stack)
+    last_snap = new_stack.pop()
+    _restore_snapshot(plan, last_snap)
+
+    gallery_items, choices = _build_gallery_and_choices(plan)
+    fig = _plot_dynamics(analyzed_first, music_cached, plan) if analyzed_first is not None else gr.update()
+    msg = f"↩️ Действие отменено! Активных сцен: **{len(choices)}** (~**{plan.total_duration:.1f}с**)."
+    return (
+        plan,
+        new_stack,
+        gallery_items,
+        gr.update(choices=choices, value=choices),
+        fig,
+        msg,
+    )
+
+
 def run_analysis_and_plan(
     video_files,
     music_files,
@@ -502,18 +719,7 @@ def run_analysis_and_plan(
         dedup_threshold=float(dedup_threshold),
     )
 
-    gallery_items = []
-    choices = []
-    for c in plan.clips:
-        mid_t = 0.5 * (c.start + c.end)
-        thumb = extract_frame_at(c.video_path, mid_t)
-        label = (
-            f"#{c.clip_id} | {format_time(c.start)}–{format_time(c.end)} "
-            f"({c.duration:.1f}с) | {c.phase} | score {c.score:.2f}"
-        )
-        choices.append(label)
-        if thumb is not None:
-            gallery_items.append((thumb, label))
+    gallery_items, choices = _build_gallery_and_choices(plan)
 
     fig = _plot_dynamics(analyzed[0], music_analysis, plan)
     encoder = detect_best_h264_encoder("auto")
@@ -525,7 +731,18 @@ def run_analysis_and_plan(
         status += f" | Музыка: **{music_analysis.bpm:.0f} BPM**"
 
     progress(1.0, desc="Готово!")
-    return plan, fig, gallery_items, gr.update(choices=choices, value=choices), status
+    return (
+        plan,
+        analyzed[0],
+        music_analysis,
+        [],
+        -1,
+        None,
+        fig,
+        gallery_items,
+        gr.update(choices=choices, value=choices),
+        status,
+    )
 
 
 def run_final_render(
@@ -552,10 +769,9 @@ def run_final_render(
 
     selected_set = set(selected_labels or [])
     for c in plan.clips:
-        label = (
-            f"#{c.clip_id} | {format_time(c.start)}–{format_time(c.end)} "
-            f"({c.duration:.1f}с) | {c.phase} | score {c.score:.2f}"
-        )
+        if not c.enabled:
+            continue
+        label = _clip_label(c)
         c.enabled = (label in selected_set) if selected_set else True
 
     crop_mode = "blur_bg" if "Размытый фон" in crop_mode_label else "smart_track"
@@ -619,6 +835,10 @@ def build_ui() -> gr.Blocks:
 
         state_ranges = gr.State([])
         state_plan = gr.State(None)
+        state_analyzed_first = gr.State(None)
+        state_music_analysis = gr.State(None)
+        state_undo_stack = gr.State([])
+        state_selected_clip_id = gr.State(-1)
         state_frame_shape = gr.State((1080, 1920))
         state_sidebar_open = gr.State(False)
 
@@ -842,16 +1062,51 @@ def build_ui() -> gr.Blocks:
                 status_md = gr.Markdown("")
                 dynamics_plot = gr.Plot(label="График динамики и выбранные моменты")
 
-                with gr.Accordion("🎞️ Выбранные сцены (можно убрать лишнюю в 1 клик перед рендером)", open=True):
-                    scene_gallery = gr.Gallery(
-                        label="Превью сцен",
-                        columns=4,
-                        height=260,
-                        object_fit="contain",
-                        allow_preview=False,
-                        preview=False,
-                    )
-                    scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
+                with gr.Accordion("🎞️ Выбранные сцены — кликните по кадру для просмотра, подрезки, Delete / Ctrl+Z", open=True):
+                    gr.HTML(_tip("Интерактивный редактор сцен", "Нажмите ЛКМ по любому кадру — он обведётся синей рамкой и откроется мини-видео справа. Там можно подтянуть начало/конец, удалить клавишей Delete или вернуть назад через Ctrl+Z / Ctrl+Я."))
+                    with gr.Row():
+                        with gr.Column(scale=3):
+                            scene_gallery = gr.Gallery(
+                                label="Лента сцен (кликните для просмотра и правки)",
+                                elem_id="scene-gallery",
+                                columns=4,
+                                height=280,
+                                object_fit="contain",
+                                allow_preview=False,
+                                preview=False,
+                            )
+                            with gr.Row():
+                                delete_clip_btn = gr.Button(
+                                    "🗑️ Удалить выбранную (Delete)",
+                                    variant="stop",
+                                    size="sm",
+                                    elem_id="btn-delete-clip",
+                                )
+                                undo_clip_btn = gr.Button(
+                                    "↩️ Отменить (Ctrl+Z / Я)",
+                                    variant="secondary",
+                                    size="sm",
+                                    elem_id="btn-undo-clip",
+                                )
+                        with gr.Column(scale=2):
+                            clip_inspector_md = gr.Markdown("Кликните по любой картинке слева, чтобы посмотреть и подрезать этот фрагмент.")
+                            clip_preview_video = gr.Video(
+                                label="🎬 Мини-просмотр выбранного момента",
+                                height=220,
+                                autoplay=True,
+                            )
+                            with gr.Row():
+                                clip_start_sl = gr.Slider(0.0, 100.0, value=0.0, step=0.1, label="Начало (сек)")
+                                clip_end_sl = gr.Slider(0.0, 100.0, value=5.0, step=0.1, label="Конец (сек)")
+                            with gr.Row():
+                                nudge_s_minus = gr.Button("⏪ Начало -1с", size="sm")
+                                nudge_s_plus = gr.Button("⏩ Начало +1с", size="sm")
+                                nudge_e_minus = gr.Button("⏪ Конец -1с", size="sm")
+                                nudge_e_plus = gr.Button("⏩ Конец +1с", size="sm")
+                            apply_trim_btn = gr.Button("✅ Применить границы и обновить мини-видео", variant="primary", size="sm")
+
+                    with gr.Accordion("☑️ Список галочек всех сцен", open=False):
+                        scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
 
                 output_video = gr.Video(label="Готовый ролик")
 
@@ -1003,8 +1258,112 @@ def build_ui() -> gr.Blocks:
                 speech_guard_cb,
                 dedup_sl,
             ],
-            outputs=[state_plan, dynamics_plot, scene_gallery, scene_checkboxes, status_md],
+            outputs=[
+                state_plan,
+                state_analyzed_first,
+                state_music_analysis,
+                state_undo_stack,
+                state_selected_clip_id,
+                clip_preview_video,
+                dynamics_plot,
+                scene_gallery,
+                scene_checkboxes,
+                status_md,
+            ],
         )
+
+        # Interactive scene selection, trimming, Delete & Ctrl+Z / Ctrl+Я undo
+        scene_gallery.select(
+            fn=on_scene_selected,
+            inputs=[state_plan],
+            outputs=[
+                state_selected_clip_id,
+                clip_preview_video,
+                clip_start_sl,
+                clip_end_sl,
+                clip_inspector_md,
+            ],
+        )
+        nudge_s_minus.click(
+            fn=lambda s, e: on_nudge_trim(s, e, -1.0, 0.0),
+            inputs=[clip_start_sl, clip_end_sl],
+            outputs=[clip_start_sl, clip_end_sl],
+        )
+        nudge_s_plus.click(
+            fn=lambda s, e: on_nudge_trim(s, e, 1.0, 0.0),
+            inputs=[clip_start_sl, clip_end_sl],
+            outputs=[clip_start_sl, clip_end_sl],
+        )
+        nudge_e_minus.click(
+            fn=lambda s, e: on_nudge_trim(s, e, 0.0, -1.0),
+            inputs=[clip_start_sl, clip_end_sl],
+            outputs=[clip_start_sl, clip_end_sl],
+        )
+        nudge_e_plus.click(
+            fn=lambda s, e: on_nudge_trim(s, e, 0.0, 1.0),
+            inputs=[clip_start_sl, clip_end_sl],
+            outputs=[clip_start_sl, clip_end_sl],
+        )
+        apply_trim_btn.click(
+            fn=on_apply_clip_trim,
+            inputs=[
+                state_plan,
+                state_selected_clip_id,
+                clip_start_sl,
+                clip_end_sl,
+                state_undo_stack,
+                state_analyzed_first,
+                state_music_analysis,
+            ],
+            outputs=[
+                state_plan,
+                state_undo_stack,
+                clip_preview_video,
+                scene_gallery,
+                scene_checkboxes,
+                dynamics_plot,
+                clip_inspector_md,
+            ],
+        )
+        delete_clip_btn.click(
+            fn=on_delete_selected_clip,
+            inputs=[
+                state_plan,
+                state_selected_clip_id,
+                state_undo_stack,
+                state_analyzed_first,
+                state_music_analysis,
+            ],
+            outputs=[
+                state_plan,
+                state_undo_stack,
+                state_selected_clip_id,
+                clip_preview_video,
+                scene_gallery,
+                scene_checkboxes,
+                dynamics_plot,
+                clip_inspector_md,
+            ],
+        )
+        undo_clip_btn.click(
+            fn=on_undo_clip_edit,
+            inputs=[
+                state_plan,
+                state_undo_stack,
+                state_analyzed_first,
+                state_music_analysis,
+            ],
+            outputs=[
+                state_plan,
+                state_undo_stack,
+                scene_gallery,
+                scene_checkboxes,
+                dynamics_plot,
+                clip_inspector_md,
+            ],
+        )
+
+        demo.load(fn=None, js=HOTKEYS_JS)
 
         render_btn.click(
             fn=run_final_render,
