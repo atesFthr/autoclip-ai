@@ -1,4 +1,4 @@
-"""AutoClip AI — Clean Local Web UI (Gradio) with slide-out settings & ? tooltips."""
+"""AutoClip AI — Clean Local Web UI (Gradio) with Downloader & Editor workspaces, slide-out settings & ? tooltips."""
 
 from __future__ import annotations
 
@@ -13,6 +13,19 @@ import matplotlib.pyplot as plt
 
 from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
+from core.downloader import (
+    DEFAULT_FOLDER_PRESETS,
+    QUALITY_PRESETS,
+    DownloadConfig,
+    DownloaderError,
+    download_batch,
+    fetch_media_info,
+    list_media_in_folder,
+    load_saved_download_dir,
+    parse_urls_from_text,
+    pick_folder_dialog,
+    save_download_dir,
+)
 from core.matcher import EditPlan, build_edit_plan
 from core.media_utils import (
     detect_best_h264_encoder,
@@ -61,7 +74,7 @@ CUSTOM_CSS = """
     bottom: 135%;
     left: 50%;
     transform: translateX(-50%);
-    width: 240px;
+    width: 245px;
     padding: 8px 10px;
     border-radius: 8px;
     background: #111827;
@@ -85,12 +98,6 @@ CUSTOM_CSS = """
     z-index: 9999;
     pointer-events: none;
 }
-.header-bar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-}
 """
 
 
@@ -113,15 +120,141 @@ def _extract_file_paths(files_input) -> List[str]:
     return paths
 
 
+# ========================= DOWNLOADER WORKSPACE HANDLERS =========================
+
+def on_folder_preset_change(preset_label: str):
+    target = DEFAULT_FOLDER_PRESETS.get(preset_label)
+    if target is None:
+        return gr.update(), gr.update(), gr.update()
+    target.mkdir(parents=True, exist_ok=True)
+    path_str = str(target.resolve())
+    save_download_dir(path_str)
+    videos, audios = list_media_in_folder(path_str)
+    return (
+        path_str,
+        gr.update(choices=videos, value=videos[:1]),
+        gr.update(choices=audios, value=audios[:1]),
+    )
+
+
+def on_pick_folder(current_dir: str):
+    chosen = pick_folder_dialog(current_dir)
+    if not chosen:
+        return current_dir, gr.update(), gr.update()
+    save_download_dir(chosen)
+    videos, audios = list_media_in_folder(chosen)
+    return (
+        chosen,
+        gr.update(choices=videos, value=videos[:1]),
+        gr.update(choices=audios, value=audios[:1]),
+    )
+
+
+def on_refresh_folder(folder_path: str):
+    videos, audios = list_media_in_folder(folder_path)
+    return (
+        gr.update(choices=videos, value=videos[:1]),
+        gr.update(choices=audios, value=audios[:1]),
+    )
+
+
+def on_inspect_urls(urls_text: str, cookies_browser: str):
+    urls = parse_urls_from_text(urls_text)
+    if not urls:
+        return "Вставьте хотя бы одну ссылку (YouTube, VK, Twitch, TikTok и др.)."
+    try:
+        info = fetch_media_info(urls[0], cookies_from_browser=cookies_browser)
+        heights = ", ".join(f"{h}p" for h in info["available_heights"][:6]) or "авто"
+        kind = f"Плейлист ({info['playlist_count']} видео)" if info["is_playlist"] else "Видео"
+        return (
+            f"**{kind}:** {info['title']}\n\n"
+            f"Автор: `{info['uploader']}` | Длительность: `{format_time(info['duration_sec'])}` | "
+            f"Качество: `{heights}`"
+        )
+    except DownloaderError as exc:
+        return f"Ошибка проверки: {exc}"
+
+
+def on_download_media(
+    urls_text: str,
+    folder_path: str,
+    quality_label: str,
+    playlist_mode: str,
+    cookies_browser: str,
+    progress=gr.Progress(),
+):
+    urls = parse_urls_from_text(urls_text)
+    if not urls:
+        raise gr.Error("Вставьте хотя бы одну ссылку для скачивания!")
+
+    quality_key = "1080p"
+    for k, v in QUALITY_PRESETS.items():
+        if v["label"] == quality_label:
+            quality_key = k
+            break
+
+    out_dir = Path(folder_path.strip() or load_saved_download_dir())
+    cfg = DownloadConfig(
+        urls=urls,
+        output_dir=out_dir,
+        quality=quality_key,
+        playlist_mode="all" if "Весь плейлист" in playlist_mode else "single",
+        cookies_from_browser=None if cookies_browser == "none" else cookies_browser,
+    )
+
+    def _cb(frac: float, msg: str):
+        progress(frac, desc=msg)
+
+    res = download_batch(cfg, progress_cb=_cb)
+    videos, audios = list_media_in_folder(out_dir)
+
+    dl_videos = [str(p) for p in res.succeeded if p.suffix.lower() in {".mp4", ".mkv", ".mov", ".avi", ".webm"}]
+    dl_audios = [str(p) for p in res.succeeded if p.suffix.lower() in {".mp3", ".wav", ".m4a", ".flac", ".ogg"}]
+
+    msg_lines = [f"Папка: `{out_dir.resolve()}`"]
+    if res.succeeded:
+        msg_lines.append(f"**Скачано файлов: {len(res.succeeded)}**")
+        for p in res.succeeded:
+            msg_lines.append(f"- `{p.name}`")
+    if res.failed:
+        msg_lines.append(f"**Ошибки ({len(res.failed)}):**")
+        for u, err in res.failed:
+            msg_lines.append(f"- {u}: {err}")
+
+    return (
+        "\n".join(msg_lines),
+        gr.update(choices=videos, value=dl_videos or videos[:1]),
+        gr.update(choices=audios, value=dl_audios or audios[:1]),
+    )
+
+
+def send_videos_to_editor(selected_videos: List[str]):
+    if not selected_videos:
+        raise gr.Error("Выберите хотя бы одно скачанное видео в списке ниже!")
+    info_pack = on_videos_uploaded(selected_videos)
+    return (
+        selected_videos,
+        *info_pack,
+        gr.Tabs(selected="tab_editor"),
+    )
+
+
+def send_audios_to_editor(selected_audios: List[str]):
+    if not selected_audios:
+        raise gr.Error("Выберите хотя бы один аудиофайл в списке ниже!")
+    return selected_audios, gr.Tabs(selected="tab_editor")
+
+
+# ========================= EDITOR WORKSPACE HANDLERS =========================
+
 def on_videos_uploaded(files):
-    """Initialize range sliders and watermark preview frame when user uploads video(s)."""
     paths = _extract_file_paths(files)
     if not paths:
         return (
             gr.update(minimum=0, maximum=100, value=0),
             gr.update(minimum=0, maximum=100, value=100),
             [],
-            "Загрузите одно или несколько видео.",
+            "Загрузите видео или передайте их из вкладки «📥 Скачать референсы».",
             None,
             None,
             None,
@@ -221,7 +354,7 @@ def run_analysis_and_plan(
 ):
     v_paths = _extract_file_paths(video_files)
     if not v_paths:
-        raise gr.Error("Сначала загрузите хотя бы одно видео!")
+        raise gr.Error("Сначала загрузите видео или передайте его из вкладки скачивания!")
 
     m_paths = _extract_file_paths(music_files)
 
@@ -375,9 +508,15 @@ def run_final_render(
 
 def build_ui() -> gr.Blocks:
     realesrgan_ready = find_realesrgan_exe() is not None
-    realesrgan_badge = "✅ Real-ESRGAN Vulkan готов (RX 570)" if realesrgan_ready else "ℹ️ Real-ESRGAN не найден (будет FFmpeg-реставрация)"
+    realesrgan_badge = (
+        "✅ Real-ESRGAN Vulkan готов (RX 570)"
+        if realesrgan_ready
+        else "ℹ️ Real-ESRGAN не найден (будет FFmpeg-реставрация)"
+    )
+    initial_dl_dir = load_saved_download_dir()
+    init_videos, init_audios = list_media_in_folder(initial_dl_dir)
 
-    with gr.Blocks(title="AutoClip AI — Авто-монтаж видео") as demo:
+    with gr.Blocks(title="AutoClip AI — Загрузка и Авто-монтаж") as demo:
         gr.HTML(f"<style>{CUSTOM_CSS}</style>")
 
         state_ranges = gr.State([])
@@ -387,10 +526,9 @@ def build_ui() -> gr.Blocks:
 
         # === SLIDE-OUT SETTINGS DRAWER (RIGHT SIDEBAR) ===
         with gr.Sidebar(open=False, position="right", width=440) as settings_sidebar:
-            gr.Markdown("## ⚙️ Настройки обработки")
-            gr.Markdown("Все тонкие галочки собраны здесь, чтобы не перегружать главный экран.")
+            gr.Markdown("## ⚙️ Настройки монтажа")
+            gr.Markdown("Все тонкие галочки собраны здесь, чтобы не перегружать рабочие экраны.")
 
-            # --- 1. Anime OVA 80s-90s Enhancer ---
             gr.HTML(_tip("✨ Улучшение старого аниме (OVA 80–90х)", "Убирает мыло 360p, дымку VHS и делает контуры чёткими без добавления лишних кадров."))
             anime_mode_dd = gr.Dropdown(
                 choices=[
@@ -402,23 +540,16 @@ def build_ui() -> gr.Blocks:
                 label="Режим улучшения картинки",
             )
             gr.Markdown(f"<small>{realesrgan_badge}</small>")
-            anime_crop_4_3_cb = gr.Checkbox(
-                value=True,
-                label="Убирать чёрные полосы 4:3 по бокам",
-            )
-            gr.HTML(_tip("Родной FPS и резкость", "Сохраняет оригинальные 24 кадра/сек (без «мыльной» интерполяции 60fps). Сила регулирует резкость контуров."))
-            anime_native_fps_cb = gr.Checkbox(
-                value=True,
-                label="Сохранять родной FPS (не увеличивать кадры)",
-            )
+            anime_crop_4_3_cb = gr.Checkbox(value=True, label="Убирать чёрные полосы 4:3 по бокам")
+            gr.HTML(_tip("Родной FPS и резкость", "Сохраняет оригинальные 24 кадра/сек (без «мыльной» интерполяции 60fps)."))
+            anime_native_fps_cb = gr.Checkbox(value=True, label="Сохранять родной FPS (не увеличивать кадры)")
             with gr.Row():
                 anime_strength_sl = gr.Slider(0.5, 1.5, value=1.0, step=0.1, label="Сила резкости")
                 anime_scale_dd = gr.Dropdown(choices=[2, 4], value=2, label="AI масштаб (x2 / x4)")
 
             gr.Markdown("---")
 
-            # --- 2. Shorts 9:16 Framing ---
-            gr.HTML(_tip("📐 Кадрирование Shorts (9:16)", "«Авто-трекинг» держит героев и экшен в центре экрана. «Размытый фон» сохраняет весь широкий кадр целиком."))
+            gr.HTML(_tip("📐 Кадрирование Shorts (9:16)", "«Авто-трекинг» держит героев и экшен в центре. «Размытый фон» сохраняет весь широкий кадр целиком."))
             crop_mode_dd = gr.Dropdown(
                 choices=[
                     "Авто-трекинг объекта/лица (9:16 без пустых полей)",
@@ -430,7 +561,6 @@ def build_ui() -> gr.Blocks:
 
             gr.Markdown("---")
 
-            # --- 3. Watermark Removal ---
             gr.HTML(_tip("💧 Водяной знак", "Закрасьте кистью логотип на кадре ниже и выберите способ: быстрый delogo, зум краёв, свой логотип или дорисовка."))
             wm_mode_dd = gr.Dropdown(
                 choices=[
@@ -451,98 +581,161 @@ def build_ui() -> gr.Blocks:
 
             gr.Markdown("---")
 
-            # --- 4. Audio & Vector Diversity ---
-            gr.HTML(_tip("🔊 Звук и разнообразие кадров", "Speech Guard не режет слова на полуслове (если ролик без музыки). Дедупликация не даёт повторять похожие сцены."))
+            gr.HTML(_tip("🔊 Звук и разнообразие кадров", "Speech Guard не режет слова на полуслове (без музыки). Дедупликация не даёт повторять похожие сцены."))
             speech_guard_cb = gr.Checkbox(value=True, label="Speech Guard (не обрывать фразы)")
             keep_orig_audio_cb = gr.Checkbox(value=True, label="Оставлять тихий оригинал звука под музыкой")
             orig_audio_vol_sl = gr.Slider(0.0, 0.6, value=DEFAULT_ORIG_AUDIO_MIX, step=0.05, label="Громкость оригинала под музыкой")
             dedup_sl = gr.Slider(0.75, 0.99, value=0.88, step=0.01, label="Порог повторов (ниже = разнообразнее)")
 
-        # === MAIN CLEAN WORKSPACE ===
+        # === TOP HEADER ===
         with gr.Row():
             with gr.Column(scale=4):
-                gr.Markdown("# 🎬 AutoClip AI — Авто-монтаж видео (0 токенов)")
-            with gr.Column(scale=1, min_width=180):
+                gr.Markdown("# 🎬 AutoClip AI — Загрузка референсов и Авто-монтаж (0 токенов)")
+            with gr.Column(scale=1, min_width=190):
                 toggle_settings_btn = gr.Button("⚙️ Настройки", variant="secondary", size="lg")
-                gr.HTML(_tip("Панель настроек", "Открывает боковую панель: улучшение старого аниме 80–90х, удаление водяных знаков, кадрирование 9:16 и звук."))
+                gr.HTML(_tip("Боковая панель настроек", "Открывает выезжающий список: реставрация старого аниме 80–90х, водяные знаки, кроп 9:16 и звук."))
 
-        with gr.Row():
-            with gr.Column(scale=1):
-                gr.HTML(_tip("1. Исходные видео", "Перетащите один длинный фильм/OVA или сразу несколько роликов. Программа сама найдёт самые динамичные моменты."))
-                video_input = gr.File(
-                    label="Видеофайлы",
-                    file_count="multiple",
-                    file_types=["video"],
-                )
-                video_info_md = gr.Markdown("Загрузите одно или несколько видео.")
+        # === WORKSPACE TABS (DOWNLOADER <-> EDITOR) ===
+        with gr.Tabs(selected="tab_download") as main_tabs:
 
-            with gr.Column(scale=1):
-                gr.HTML(_tip("2. Музыка / Плейлист (необязательно)", "Если добавить трек — нарезка подстроится под биты и дропы музыки. Без музыки останется оригинальный звук видео."))
-                music_input = gr.File(
-                    label="Аудиофайлы (можно несколько для роликов 5–15 мин)",
-                    file_count="multiple",
-                    file_types=["audio"],
-                )
+            # ---------------- WORKSPACE 1: DOWNLOADER ----------------
+            with gr.Tab("📥 1. Скачать референсы (YouTube / Ссылки)", id="tab_download"):
+                with gr.Row():
+                    with gr.Column(scale=2):
+                        gr.HTML(_tip("Ссылки на видео или музыку", "Вставьте одну или несколько ссылок с новой строки (YouTube, VK, Twitch и др.). Можно скачать и видео, и музыку в MP3."))
+                        dl_urls_tb = gr.Textbox(
+                            lines=3,
+                            placeholder="https://www.youtube.com/watch?v=...",
+                            show_label=False,
+                        )
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("Качество и режим", "Для нарезки берите 1080p или 720p. Чтобы скачать музыку для клипа — выберите «Только музыка MP3»."))
+                        dl_quality_dd = gr.Dropdown(
+                            choices=[v["label"] for v in QUALITY_PRESETS.values()],
+                            value=QUALITY_PRESETS["1080p"]["label"],
+                            show_label=False,
+                        )
+                        dl_playlist_dd = gr.Dropdown(
+                            choices=["Только одно видео", "Весь плейлист целиком"],
+                            value="Только одно видео",
+                            label="Плейлисты",
+                        )
+                        dl_cookies_dd = gr.Dropdown(
+                            choices=["none", "chrome", "edge", "firefox"],
+                            value="none",
+                            label="Cookies браузера (если видео 18+)",
+                        )
 
-        with gr.Row():
-            with gr.Column(scale=1):
-                gr.HTML(_tip("Формат ролика", "Shorts (9:16) — вертикальный клип 15–60с. Полноценное (16:9) — горизонтальное видео 5–15 минут."))
-                format_dd = gr.Dropdown(
-                    choices=list(FORMAT_PRESETS.keys()),
-                    value="Shorts / Reels (9:16)",
-                    show_label=False,
-                )
-            with gr.Column(scale=1):
-                gr.HTML(_tip("Режим монтажа", "Пересортица — клип под ритм музыки. Лучший отрезок — один цельный кусок экшена. Выжимка — краткий пересказ по порядку."))
-                mode_dd = gr.Dropdown(
-                    choices=[
-                        "Пересортица / Клип (Remix)",
-                        "Один лучший отрезок (Peak Highlight)",
-                        "Сюжетная выжимка (Smart Digest)",
-                    ],
-                    value="Пересортица / Клип (Remix)",
-                    show_label=False,
-                )
-            with gr.Column(scale=1):
-                gr.HTML(_tip("Длительность (сек)", "Сколько секунд должно идти готовое видео. Для Shorts обычно 30–60 сек, для YouTube — 300–900 сек (5–15 мин)."))
-                duration_slider = gr.Slider(
-                    minimum=10,
-                    maximum=900,
-                    value=45,
-                    step=5,
-                    show_label=False,
-                )
+                gr.HTML(_tip("Куда сохранять референсы", "Выберите готовую папку по умолчанию или нажмите «Выбрать папку на ПК», чтобы указать любую свою папку."))
+                with gr.Row():
+                    dl_preset_dd = gr.Dropdown(
+                        choices=list(DEFAULT_FOLDER_PRESETS.keys()),
+                        value=list(DEFAULT_FOLDER_PRESETS.keys())[0],
+                        label="Папки по умолчанию",
+                        scale=2,
+                    )
+                    dl_folder_tb = gr.Textbox(
+                        value=initial_dl_dir,
+                        label="Текущий путь сохранения",
+                        scale=3,
+                    )
+                    dl_pick_btn = gr.Button("📂 Выбрать папку на ПК", variant="secondary", scale=1)
 
-        with gr.Accordion("✂️ Выбрать рабочие участки видео ползунками (по умолчанию — весь ролик)", open=False):
-            gr.HTML(_tip("Ограничение диапазона", "Сдвиньте ползунки От и До, чтобы нарезать только нужную часть фильма (например, без титров). Можно добавить несколько участков."))
-            with gr.Row():
-                range_start_sl = gr.Slider(0, 100, value=0, step=0.5, label="От (сек)")
-                range_end_sl = gr.Slider(0, 100, value=100, step=0.5, label="До (сек)")
-            range_preview_md = gr.Markdown("")
-            with gr.Row():
-                preview_start_img = gr.Image(label="Кадр начала", height=140, interactive=False)
-                preview_end_img = gr.Image(label="Кадр конца", height=140, interactive=False)
-            with gr.Row():
-                add_range_btn = gr.Button("➕ Добавить участок", variant="secondary")
-                clear_ranges_btn = gr.Button("🗑️ Сбросить", variant="secondary")
-            ranges_list_md = gr.Markdown("По умолчанию берётся выбор ползунков (или всё видео).")
+                with gr.Row():
+                    dl_inspect_btn = gr.Button("🔎 Проверить ссылку", variant="secondary")
+                    dl_start_btn = gr.Button("⬇️ Скачать в выбранную папку", variant="primary", size="lg")
+                    go_to_editor_btn = gr.Button("Перейти в Монтажёр →", variant="secondary")
 
-        with gr.Row():
-            with gr.Column(scale=1):
-                analyze_btn = gr.Button("🔍 1. Найти лучшие сцены", variant="primary", size="lg")
-                gr.HTML(_tip("Что делает кнопка 1", "Прогоняет видео через локальные векторы и анализ движения (0 токенов), строит график и показывает превью найденных сцен."))
-            with gr.Column(scale=1):
-                render_btn = gr.Button("🚀 2. Собрать финальное видео", variant="primary", size="lg")
-                gr.HTML(_tip("Что делает кнопка 2", "Склеивает выбранные сцены в MP4, применяет улучшение аниме, кроп, удаление водяного знака и сводит музыку."))
+                dl_status_md = gr.Markdown("")
 
-        status_md = gr.Markdown("")
-        dynamics_plot = gr.Plot(label="График динамики и выбранные моменты")
+                gr.Markdown("### 📁 Скачанные файлы в выбранной папке")
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("Скачанные видео", "Отметьте нужные ролики и нажмите кнопку ниже — они сразу откроются в окне Авто-монтажа."))
+                        dl_videos_cb = gr.CheckboxGroup(choices=init_videos, value=init_videos[:1], show_label=False)
+                        send_vid_btn = gr.Button("✂️ Передать выбранные видео в Монтажёр →", variant="primary")
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("Скачанная музыка (MP3)", "Отметьте треки и передайте их в звуковую дорожку Авто-монтажа для синхронизации по битам."))
+                        dl_audios_cb = gr.CheckboxGroup(choices=init_audios, value=init_audios[:1], show_label=False)
+                        send_aud_btn = gr.Button("🎵 Передать выбранную музыку в Монтажёр →", variant="secondary")
+                dl_refresh_btn = gr.Button("🔄 Обновить список файлов в папке", variant="secondary", size="sm")
 
-        with gr.Accordion("🎞️ Выбранные сцены (можно убрать лишнюю в 1 клик перед рендером)", open=True):
-            scene_gallery = gr.Gallery(label="Превью сцен", columns=5, height=200)
-            scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
+            # ---------------- WORKSPACE 2: AUTO EDITOR ----------------
+            with gr.Tab("🎬 2. Авто-монтаж (Shorts / 5–15 мин)", id="tab_editor"):
+                with gr.Row():
+                    back_to_dl_btn = gr.Button("← 📥 Скачать ещё видео / музыку", variant="secondary", size="sm")
 
-        output_video = gr.Video(label="Готовый ролик")
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("1. Исходные видео", "Перетащите файлы с ПК или передайте их в 1 клик из вкладки «📥 Скачать референсы»."))
+                        video_input = gr.File(
+                            label="Видеофайлы",
+                            file_count="multiple",
+                            file_types=["video"],
+                        )
+                        video_info_md = gr.Markdown("Загрузите видео или передайте их из вкладки «📥 Скачать референсы».")
+
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("2. Музыка / Плейлист (необязательно)", "Если добавить трек — нарезка подстроится под биты и дропы музыки. Без музыки останется звук видео."))
+                        music_input = gr.File(
+                            label="Аудиофайлы (можно несколько для роликов 5–15 мин)",
+                            file_count="multiple",
+                            file_types=["audio"],
+                        )
+
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("Формат ролика", "Shorts (9:16) — вертикальный клип 15–60с. Полноценное (16:9) — горизонтальное видео 5–15 минут."))
+                        format_dd = gr.Dropdown(
+                            choices=list(FORMAT_PRESETS.keys()),
+                            value="Shorts / Reels (9:16)",
+                            show_label=False,
+                        )
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("Режим монтажа", "Пересортица — клип под ритм. Лучший отрезок — один цельный кусок экшена. Выжимка — краткий пересказ по порядку."))
+                        mode_dd = gr.Dropdown(
+                            choices=[
+                                "Пересортица / Клип (Remix)",
+                                "Один лучший отрезок (Peak Highlight)",
+                                "Сюжетная выжимка (Smart Digest)",
+                            ],
+                            value="Пересортица / Клип (Remix)",
+                            show_label=False,
+                        )
+                    with gr.Column(scale=1):
+                        gr.HTML(_tip("Длительность (сек)", "Сколько секунд должно идти готовое видео: 30–60 сек для Shorts, 300–900 сек (5–15 мин) для YouTube."))
+                        duration_slider = gr.Slider(minimum=10, maximum=900, value=45, step=5, show_label=False)
+
+                with gr.Accordion("✂️ Выбрать рабочие участки видео ползунками (по умолчанию — весь ролик)", open=False):
+                    gr.HTML(_tip("Ограничение диапазона", "Сдвиньте ползунки От и До, чтобы нарезать только нужную часть фильма (например, без титров)."))
+                    with gr.Row():
+                        range_start_sl = gr.Slider(0, 100, value=0, step=0.5, label="От (сек)")
+                        range_end_sl = gr.Slider(0, 100, value=100, step=0.5, label="До (сек)")
+                    range_preview_md = gr.Markdown("")
+                    with gr.Row():
+                        preview_start_img = gr.Image(label="Кадр начала", height=140, interactive=False)
+                        preview_end_img = gr.Image(label="Кадр конца", height=140, interactive=False)
+                    with gr.Row():
+                        add_range_btn = gr.Button("➕ Добавить участок", variant="secondary")
+                        clear_ranges_btn = gr.Button("🗑️ Сбросить", variant="secondary")
+                    ranges_list_md = gr.Markdown("По умолчанию берётся выбор ползунков (или всё видео).")
+
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        analyze_btn = gr.Button("🔍 1. Найти лучшие сцены", variant="primary", size="lg")
+                        gr.HTML(_tip("Что делает кнопка 1", "Прогоняет видео через локальные векторы и анализ движения (0 токенов), строит график и превью сцен."))
+                    with gr.Column(scale=1):
+                        render_btn = gr.Button("🚀 2. Собрать финальное видео", variant="primary", size="lg")
+                        gr.HTML(_tip("Что делает кнопка 2", "Склеивает выбранные сцены в MP4, применяет реставрацию аниме, кроп, удаление водяного знака и сводит музыку."))
+
+                status_md = gr.Markdown("")
+                dynamics_plot = gr.Plot(label="График динамики и выбранные моменты")
+
+                with gr.Accordion("🎞️ Выбранные сцены (можно убрать лишнюю в 1 клик перед рендером)", open=True):
+                    scene_gallery = gr.Gallery(label="Превью сцен", columns=5, height=200)
+                    scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
+
+                output_video = gr.Video(label="Готовый ролик")
 
         # === EVENTS ===
         def _toggle_sidebar(is_open: bool):
@@ -555,6 +748,59 @@ def build_ui() -> gr.Blocks:
             outputs=[state_sidebar_open, settings_sidebar],
         )
 
+        # Workspace navigation
+        go_to_editor_btn.click(fn=lambda: gr.Tabs(selected="tab_editor"), outputs=[main_tabs])
+        back_to_dl_btn.click(fn=lambda: gr.Tabs(selected="tab_download"), outputs=[main_tabs])
+
+        # Downloader events
+        dl_preset_dd.change(
+            fn=on_folder_preset_change,
+            inputs=[dl_preset_dd],
+            outputs=[dl_folder_tb, dl_videos_cb, dl_audios_cb],
+        )
+        dl_pick_btn.click(
+            fn=on_pick_folder,
+            inputs=[dl_folder_tb],
+            outputs=[dl_folder_tb, dl_videos_cb, dl_audios_cb],
+        )
+        dl_refresh_btn.click(
+            fn=on_refresh_folder,
+            inputs=[dl_folder_tb],
+            outputs=[dl_videos_cb, dl_audios_cb],
+        )
+        dl_inspect_btn.click(
+            fn=on_inspect_urls,
+            inputs=[dl_urls_tb, dl_cookies_dd],
+            outputs=[dl_status_md],
+        )
+        dl_start_btn.click(
+            fn=on_download_media,
+            inputs=[dl_urls_tb, dl_folder_tb, dl_quality_dd, dl_playlist_dd, dl_cookies_dd],
+            outputs=[dl_status_md, dl_videos_cb, dl_audios_cb],
+        )
+        send_vid_btn.click(
+            fn=send_videos_to_editor,
+            inputs=[dl_videos_cb],
+            outputs=[
+                video_input,
+                range_start_sl,
+                range_end_sl,
+                state_ranges,
+                video_info_md,
+                preview_start_img,
+                preview_end_img,
+                wm_editor,
+                state_frame_shape,
+                main_tabs,
+            ],
+        )
+        send_aud_btn.click(
+            fn=send_audios_to_editor,
+            inputs=[dl_audios_cb],
+            outputs=[music_input, main_tabs],
+        )
+
+        # Editor events
         video_input.change(
             fn=on_videos_uploaded,
             inputs=[video_input],
@@ -592,10 +838,7 @@ def build_ui() -> gr.Blocks:
             outputs=[state_ranges, ranges_list_md],
         )
 
-        def _on_format_change(fmt: str):
-            return FORMAT_PRESETS[fmt].default_duration
-
-        format_dd.change(fn=_on_format_change, inputs=[format_dd], outputs=[duration_slider])
+        format_dd.change(fn=lambda fmt: FORMAT_PRESETS[fmt].default_duration, inputs=[format_dd], outputs=[duration_slider])
 
         analyze_btn.click(
             fn=run_analysis_and_plan,

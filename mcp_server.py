@@ -21,6 +21,12 @@ except ImportError:
 
 from config import DEFAULT_ORIG_AUDIO_MIX, FORMAT_PRESETS, OUTPUT_DIR
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
+from core.downloader import (
+    DEFAULT_FOLDER_PRESETS,
+    DownloadConfig,
+    download_batch,
+    load_saved_download_dir,
+)
 from core.matcher import build_edit_plan
 from core.media_utils import detect_best_h264_encoder, probe_video
 from core.music_analyzer import MusicAnalysis, analyze_music, prepare_music_track
@@ -82,8 +88,34 @@ def autoclip_list_presets() -> Dict[str, Any]:
             "AI Апскейл (Real-ESRGAN Vulkan)",
         ],
         "realesrgan_vulkan_ready": find_realesrgan_exe() is not None,
+        "default_reference_folders": {k: str(v.resolve()) for k, v in DEFAULT_FOLDER_PRESETS.items()},
         "hardware_encoder": detect_best_h264_encoder("auto"),
         "vector_backend": _get_vector_engine().backend,
+    }
+
+
+@mcp.tool()
+def autoclip_download_media(
+    urls: List[str],
+    output_dir: Optional[str] = None,
+    quality: str = "1080p",
+    playlist_mode: str = "single",
+    cookies_from_browser: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Download video or audio (quality='audio' for MP3) from YouTube/URLs into a reference folder."""
+    target_dir = Path(output_dir) if output_dir else Path(load_saved_download_dir())
+    cfg = DownloadConfig(
+        urls=urls,
+        output_dir=target_dir,
+        quality=quality,
+        playlist_mode=playlist_mode,
+        cookies_from_browser=cookies_from_browser,
+    )
+    res = download_batch(cfg)
+    return {
+        "output_dir": str(target_dir.resolve()),
+        "succeeded": [str(p.resolve()) for p in res.succeeded],
+        "failed": [{"url": u, "error": e} for u, e in res.failed],
     }
 
 

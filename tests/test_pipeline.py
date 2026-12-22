@@ -241,3 +241,20 @@ def test_anime_enhancer_and_4_3_bar_detection(tmp_path):
     info = probe_video(str(out_anime))
     assert info.width == 1080 and info.height == 1920
     assert abs(info.fps - 24.0) < 0.5
+
+
+def test_downloader_helpers(tmp_path):
+    from core.downloader import (
+        DEFAULT_FOLDER_PRESETS,
+        list_media_in_folder,
+        parse_urls_from_text,
+    )
+
+    urls = parse_urls_from_text("https://youtu.be/abc\n# comment\nhttps://youtu.be/abc https://youtu.be/xyz")
+    assert urls == ["https://youtu.be/abc", "https://youtu.be/xyz"]
+    assert len(DEFAULT_FOLDER_PRESETS) >= 3
+
+    (tmp_path / "clip1.mp4").write_bytes(b"123")
+    (tmp_path / "track1.mp3").write_bytes(b"456")
+    vids, auds = list_media_in_folder(tmp_path)
+    assert len(vids) == 1 and len(auds) == 1
