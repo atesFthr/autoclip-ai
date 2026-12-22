@@ -253,3 +253,41 @@ def make_clip_preview(
     if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 1000:
         return out_path
     return None
+
+
+def make_fast_buffer_mp4(
+    video_path: str,
+    buf_start: float,
+    buf_end: float,
+    out_path: Path,
+) -> Optional[Path]:
+    """Create a fast stream-copied MP4 buffer with +faststart so browser players always show exact duration (no NaN:NaN)."""
+    dur = max(1.0, float(buf_end) - float(buf_start))
+    ffmpeg = get_ffmpeg_exe()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{max(0.0, buf_start):.3f}",
+        "-i",
+        str(video_path),
+        "-t",
+        f"{dur:.3f}",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 2000:
+        return out_path
+    # Fallback to fast re-encode if source container/codec can't stream-copy to MP4
+    return make_clip_preview(video_path, buf_start, buf_end, out_path)

@@ -78,24 +78,57 @@ def get_output_dir() -> Path:
     return d
 
 
-def load_audio_settings() -> Dict[str, object]:
-    """Load persisted audio & vector settings from user_settings.json."""
+def load_editor_settings() -> Dict[str, object]:
+    """Load all persisted editor/slider settings (audio, framing, anime, batch) from user_settings.json."""
     defaults: Dict[str, object] = {
         "speech_guard": True,
         "keep_orig_audio": True,
         "orig_audio_vol": DEFAULT_ORIG_AUDIO_MIX,
         "dedup_threshold": DEDUP_COSINE_THRESHOLD,
+        "crop_mode": "Чёрные полосы сверху и снизу (кино-формат, чётче)",
+        "crop_zoom": 115,
+        "crop_pan_x": 0,
+        "crop_pan_y": 0,
+        "anime_mode": "Быстрая аниме-реставрация (FFmpeg)",
+        "anime_crop_4_3": True,
+        "anime_native_fps": True,
+        "anime_strength": 1.0,
+        "anime_scale": 2,
+        "split_multi": True,
+        "max_batch_sec": 58,
     }
     if not SETTINGS_PATH.exists():
         return defaults
     try:
         data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        saved = data.get("audio_settings")
-        if isinstance(saved, dict):
-            defaults.update(saved)
+        for key in ("audio_settings", "editor_settings"):
+            saved = data.get(key)
+            if isinstance(saved, dict):
+                defaults.update(saved)
     except Exception:
         pass
     return defaults
+
+
+def save_editor_settings(updates: Dict[str, object]) -> None:
+    """Persist any subset of editor/slider settings into user_settings.json."""
+    data: Dict[str, object] = {}
+    if SETTINGS_PATH.exists():
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    cur = data.get("editor_settings")
+    if not isinstance(cur, dict):
+        cur = {}
+    cur.update(updates)
+    data["editor_settings"] = cur
+    SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def load_audio_settings() -> Dict[str, object]:
+    """Backward-compatible wrapper returning persisted audio & vector settings."""
+    return load_editor_settings()
 
 
 def save_audio_settings(
@@ -104,20 +137,14 @@ def save_audio_settings(
     orig_audio_vol: float,
     dedup_threshold: float,
 ) -> None:
-    """Persist audio & vector settings so user doesn't have to reconfigure on restart."""
-    data: Dict[str, object] = {}
-    if SETTINGS_PATH.exists():
-        try:
-            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-    data["audio_settings"] = {
-        "speech_guard": bool(speech_guard),
-        "keep_orig_audio": bool(keep_orig_audio),
-        "orig_audio_vol": float(orig_audio_vol),
-        "dedup_threshold": float(dedup_threshold),
-    }
-    SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    save_editor_settings(
+        {
+            "speech_guard": bool(speech_guard),
+            "keep_orig_audio": bool(keep_orig_audio),
+            "orig_audio_vol": float(orig_audio_vol),
+            "dedup_threshold": float(dedup_threshold),
+        }
+    )
 
 
 @dataclass(frozen=True)

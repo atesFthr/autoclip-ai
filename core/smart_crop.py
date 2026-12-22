@@ -115,6 +115,21 @@ def build_crop_filter(
     src_ar = src_w / float(max(1, src_h))
     dst_ar = dst_w / float(max(1, dst_h))
 
+    if crop_mode == "letterbox":
+        # Proportional fit on clean black canvas (top/bottom black bars) controlled by scalar zoom!
+        fg_w = max(16, int(round(dst_w * zoom)))
+        fg_h = max(16, int(round(dst_h * zoom)))
+        fg_w -= fg_w % 2
+        fg_h -= fg_h % 2
+        off_x = int(round(pan_x * dst_w * 0.35))
+        off_y = int(round(pan_y * dst_h * 0.35))
+        return (
+            f"split[bg][fg];"
+            f"[bg]scale={dst_w}:{dst_h},drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill[bgb];"
+            f"[fg]scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos[fgb];"
+            f"[bgb][fgb]overlay=(W-w)/2+{off_x}:(H-h)/2+{off_y}:shortest=1,setsar=1"
+        )
+
     if crop_mode == "blur_bg":
         fg_w = max(16, int(round(dst_w * zoom)))
         fg_h = max(16, int(round(dst_h * zoom)))
@@ -188,14 +203,17 @@ def render_capcut_preview_frame(
     pan_x = max(-1.0, min(1.0, float(pan_x)))
     pan_y = max(-1.0, min(1.0, float(pan_y)))
 
-    if crop_mode == "blur_bg":
-        # Blurred cover background
-        scale_bg = max(pw / float(src_w), ph / float(src_h))
-        bg_w, bg_h = max(pw, int(src_w * scale_bg)), max(ph, int(src_h * scale_bg))
-        bg = cv2.resize(frame_rgb, (bg_w, bg_h), interpolation=cv2.INTER_AREA)
-        bx = (bg_w - pw) // 2
-        by = (bg_h - ph) // 2
-        canvas = cv2.GaussianBlur(bg[by : by + ph, bx : bx + pw], (31, 31), 0)
+    if crop_mode in ("blur_bg", "letterbox"):
+        if crop_mode == "letterbox":
+            canvas = np.zeros((ph, pw, 3), dtype=np.uint8)
+        else:
+            # Blurred cover background
+            scale_bg = max(pw / float(src_w), ph / float(src_h))
+            bg_w, bg_h = max(pw, int(src_w * scale_bg)), max(ph, int(src_h * scale_bg))
+            bg = cv2.resize(frame_rgb, (bg_w, bg_h), interpolation=cv2.INTER_AREA)
+            bx = (bg_w - pw) // 2
+            by = (bg_h - ph) // 2
+            canvas = cv2.GaussianBlur(bg[by : by + ph, bx : bx + pw], (31, 31), 0)
 
         # Scaled foreground
         scale_fg = min(pw / float(src_w), ph / float(src_h)) * zoom
