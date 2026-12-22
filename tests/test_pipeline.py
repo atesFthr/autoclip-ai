@@ -277,3 +277,13 @@ def test_stream_sniffer_html_extraction():
     cf_html = "<html><title>Just a moment...</title><div class='cf-turnstile'></div></html>"
     res_cf = extract_streams_and_embeds_from_html(cf_html, "https://protected.example/")
     assert res_cf.blocked_reason is not None
+
+
+def test_browser_catcher_stream_filtering():
+    from core.browser_catcher import is_valid_media_stream_url, sanitize_filename
+
+    assert is_valid_media_stream_url("https://cdn.example.com/hls/master.m3u8?k=1") == "HLS (.m3u8)"
+    assert is_valid_media_stream_url("https://cdn.example.com/vid/ep1.mp4") == "MP4"
+    assert is_valid_media_stream_url("https://cdn.example.com/hls/seg_001.ts") is None
+    assert is_valid_media_stream_url("https://doubleclick.net/ad.mp4") is None
+    assert sanitize_filename("Инуясики: Серия 1 / 1990*?") == "Инуясики Серия 1 1990"

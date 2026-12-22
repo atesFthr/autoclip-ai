@@ -20,6 +20,7 @@ from config import (
     set_storage_root,
 )
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
+from core.browser_catcher import BrowserStreamCatcher, download_captured_streams
 from core.downloader import (
     QUALITY_PRESETS,
     DownloadConfig,
@@ -49,6 +50,7 @@ from core.watermark_remover import WatermarkConfig, extract_boxes_from_editor
 matplotlib.use("Agg")
 
 VECTOR_ENGINE = VectorEngine(use_openclip=True)
+BROWSER_CATCHER = BrowserStreamCatcher()
 
 CUSTOM_CSS = """
 .help-row {
@@ -244,6 +246,67 @@ def on_download_media(
         "\n".join(msg_lines),
         gr.update(choices=videos, value=dl_videos or videos[:1]),
         gr.update(choices=audios, value=dl_audios or audios[:1]),
+    )
+
+
+def on_browser_open(urls_text: str):
+    urls = parse_urls_from_text(urls_text)
+    target = urls[0] if urls else "https://old.yummyani.me/"
+    msg = BROWSER_CATCHER.open_url(target)
+    streams = BROWSER_CATCHER.get_captured()
+    labels = [s.display_label for s in streams]
+    return msg, gr.update(choices=labels, value=labels)
+
+
+def on_browser_refresh():
+    streams = BROWSER_CATCHER.get_captured()
+    labels = [s.display_label for s in streams]
+    msg = BROWSER_CATCHER.status
+    if streams:
+        msg += f"\n\nНайдено потоков: **{len(streams)}**. Отметьте нужные серии (или оставьте все) и нажмите «Скачать»."
+    return msg, gr.update(choices=labels, value=labels)
+
+
+def on_browser_clear():
+    BROWSER_CATCHER.clear_captured()
+    return "Список пойманных потоков очищен.", gr.update(choices=[], value=[])
+
+
+def on_browser_close():
+    msg = BROWSER_CATCHER.close()
+    return msg
+
+
+def on_browser_download_selected(selected_labels: List[str], folder_path: str, progress=gr.Progress()):
+    streams = BROWSER_CATCHER.get_captured()
+    if not streams:
+        raise gr.Error("Пока не поймано ни одного видеопотока. Включите серию в открытом окне браузера и нажмите «Обновить».")
+    chosen = [s for s in streams if s.display_label in set(selected_labels or [])]
+    if not chosen:
+        chosen = streams
+
+    out_dir = Path(folder_path.strip() or load_saved_download_dir())
+
+    def _cb(frac: float, msg: str):
+        progress(frac, desc=msg)
+
+    succeeded, failed = download_captured_streams(chosen, out_dir, progress_cb=_cb)
+    videos, audios = list_media_in_folder(out_dir)
+
+    lines = [f"Папка: `{out_dir.resolve()}`"]
+    if succeeded:
+        lines.append(f"**Скачано серий: {len(succeeded)}**")
+        for p in succeeded:
+            lines.append(f"- `{p.name}`")
+    if failed:
+        lines.append(f"**Ошибки ({len(failed)}):**")
+        for lbl, err in failed:
+            lines.append(f"- {lbl}: {err}")
+
+    return (
+        "\n".join(lines),
+        gr.update(choices=videos, value=[str(p) for p in succeeded] or videos[:1]),
+        gr.update(choices=audios, value=audios[:1]),
     )
 
 
@@ -667,6 +730,17 @@ def build_ui() -> gr.Blocks:
 
                 dl_status_md = gr.Markdown("")
 
+                with gr.Accordion("🌐 Интерактивный ловец серий в браузере (для аниме-сайтов с плеерами)", open=True):
+                    gr.HTML(_tip("Как работает ловец браузера", "Открывает обычное окно Chrome/Edge. Вы сами заходите на сайт, при необходимости проходите капчу, выбираете озвучку/серию и жмёте Play — программа сама ловит ссылки .m3u8/.mp4 и скачивает все отмеченные серии."))
+                    with gr.Row():
+                        br_open_btn = gr.Button("🌐 Открыть сайт в окне браузера", variant="primary")
+                        br_refresh_btn = gr.Button("🔄 Показать пойманные серии", variant="secondary")
+                        br_clear_btn = gr.Button("🧹 Очистить список", variant="secondary")
+                        br_close_btn = gr.Button("✖️ Закрыть браузер", variant="secondary")
+                    br_status_md = gr.Markdown("Нажмите «Открыть сайт в окне браузера», включите нужную серию (или по очереди несколько серий) и нажмите «Показать пойманные серии».")
+                    br_streams_cb = gr.CheckboxGroup(label="Пойманные видеопотоки (можно отметить все серии)", choices=[], value=[])
+                    br_download_btn = gr.Button("⬇️ Скачать отмеченные серии в выбранную папку", variant="primary")
+
                 gr.Markdown("### 📁 Скачанные файлы в выбранной папке")
                 with gr.Row():
                     with gr.Column(scale=1):
@@ -796,6 +870,31 @@ def build_ui() -> gr.Blocks:
             fn=on_download_media,
             inputs=[dl_urls_tb, dl_folder_tb, dl_quality_dd, dl_playlist_dd, dl_cookies_dd],
             outputs=[dl_status_md, dl_videos_cb, dl_audios_cb],
+        )
+        br_open_btn.click(
+            fn=on_browser_open,
+            inputs=[dl_urls_tb],
+            outputs=[br_status_md, br_streams_cb],
+        )
+        br_refresh_btn.click(
+            fn=on_browser_refresh,
+            inputs=[],
+            outputs=[br_status_md, br_streams_cb],
+        )
+        br_clear_btn.click(
+            fn=on_browser_clear,
+            inputs=[],
+            outputs=[br_status_md, br_streams_cb],
+        )
+        br_close_btn.click(
+            fn=on_browser_close,
+            inputs=[],
+            outputs=[br_status_md],
+        )
+        br_download_btn.click(
+            fn=on_browser_download_selected,
+            inputs=[br_streams_cb, dl_folder_tb],
+            outputs=[br_status_md, dl_videos_cb, dl_audios_cb],
         )
         send_vid_btn.click(
             fn=send_videos_to_editor,
