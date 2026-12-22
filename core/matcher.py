@@ -47,6 +47,48 @@ class EditPlan:
         return sum(c.duration for c in self.clips if c.enabled)
 
 
+def split_plan_into_batches(plan: EditPlan, max_batch_sec: float = 58.0) -> List[EditPlan]:
+    """Group enabled clips sequentially into multiple EditPlans, each <= max_batch_sec."""
+    enabled = [c for c in plan.clips if c.enabled]
+    if not enabled:
+        return []
+
+    limit = max(5.0, float(max_batch_sec))
+    batches: List[EditPlan] = []
+    current_clips: List[ClipDecision] = []
+    current_dur = 0.0
+
+    for clip in enabled:
+        if current_clips and (current_dur + clip.duration) > limit:
+            batches.append(
+                EditPlan(
+                    mode=plan.mode,
+                    format_name=plan.format_name,
+                    clips=current_clips,
+                    music_path=plan.music_path,
+                    bpm=plan.bpm,
+                    notes=f"Ролик #{len(batches) + 1} ({len(current_clips)} сцен, ~{current_dur:.1f}с)",
+                )
+            )
+            current_clips = []
+            current_dur = 0.0
+        current_clips.append(clip)
+        current_dur += clip.duration
+
+    if current_clips:
+        batches.append(
+            EditPlan(
+                mode=plan.mode,
+                format_name=plan.format_name,
+                clips=current_clips,
+                music_path=plan.music_path,
+                bpm=plan.bpm,
+                notes=f"Ролик #{len(batches) + 1} ({len(current_clips)} сцен, ~{current_dur:.1f}с)",
+            )
+        )
+    return batches
+
+
 @dataclass
 class _CandidateSegment:
     video_path: str

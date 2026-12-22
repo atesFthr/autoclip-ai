@@ -354,3 +354,16 @@ def test_capcut_preview_and_zoom_pan_filter():
 
     flt = build_crop_filter(1920, 1080, 1080, 1920, crop_mode="smart_track", zoom=1.5, pan_x=0.5, pan_y=-0.2)
     assert "crop=" in flt and "scale=1080:1920" in flt
+
+
+def test_batch_split_into_multiple_shorts():
+    from core.matcher import ClipDecision, EditPlan, split_plan_into_batches
+
+    clips = [
+        ClipDecision(i + 1, "v.mp4", i * 20.0, i * 20.0 + 20.0, 0.8, 0.7, 0.8, "drop", np.zeros(4, dtype=np.float32))
+        for i in range(6)  # 6 clips x 20s = 120s total
+    ]
+    plan = EditPlan(mode="Пересортица / Клип (Remix)", format_name="Shorts / Reels (9:16)", clips=clips)
+    batches = split_plan_into_batches(plan, max_batch_sec=58.0)
+    assert len(batches) == 3  # 40s + 40s + 40s
+    assert all(b.total_duration <= 58.0 for b in batches)

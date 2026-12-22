@@ -12,6 +12,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 
 from config import (
+    BASE_DIR,
     DEFAULT_ORIG_AUDIO_MIX,
     FORMAT_PRESETS,
     REFERENCE_SUBFOLDERS,
@@ -38,7 +39,7 @@ from core.downloader import (
     pick_folder_dialog,
     save_download_dir,
 )
-from core.matcher import EditPlan, build_edit_plan
+from core.matcher import EditPlan, build_edit_plan, split_plan_into_batches
 from core.media_utils import (
     detect_best_h264_encoder,
     extract_frame_at,
@@ -121,6 +122,16 @@ CUSTOM_CSS = """
     outline-offset: 2px !important;
     box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.35) !important;
     border-radius: 8px !important;
+}
+.dur-badge {
+    text-align: center;
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: #93c5fd;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: rgba(59, 130, 246, 0.14);
+    margin-bottom: 4px;
 }
 """
 
@@ -551,8 +562,29 @@ def _build_gallery_and_choices(plan: EditPlan):
     return gallery_items, choices
 
 
+def _format_duration_badge(seconds: float) -> str:
+    return f'<div class="dur-badge">⏱️ 00:00 — {format_time(seconds)}</div>'
+
+
+def _format_plan_summary_md(plan: Optional[EditPlan], split_multi: bool, max_short_sec: float) -> str:
+    if plan is None or not plan.clips:
+        return ""
+    enabled = [c for c in plan.clips if c.enabled]
+    total_dur = sum(c.duration for c in enabled)
+    base = f"📊 **Активных сцен:** {len(enabled)} | **Суммарное время:** `{format_time(total_dur)}` ({total_dur:.1f}с)"
+    if split_multi and total_dur > max_short_sec:
+        batches = split_plan_into_batches(plan, max_batch_sec=max_short_sec)
+        parts_txt = ", ".join(
+            f"Ролик #{i + 1}: `{format_time(b.total_duration)}` ({len(b.clips)} сц.)"
+            for i, b in enumerate(batches)
+        )
+        return f"{base}\n\n📦 **Пакетная разбивка (до {format_time(max_short_sec)} каждый):** соберётся **{len(batches)} роликов** → {parts_txt}"
+    return base
+
+
 def _render_preview_for_clip(clip) -> Optional[str]:
-    prev_dir = get_output_dir() / "_previews"
+    # Save mini-previews inside BASE_DIR/.cache/previews so Gradio always serves them reliably
+    prev_dir = BASE_DIR / ".cache" / "previews"
     out_p = prev_dir / f"clip_{clip.clip_id}_{int(clip.start * 10)}_{int(clip.end * 10)}.mp4"
     if out_p.exists() and out_p.stat().st_size > 1000:
         return str(out_p)
@@ -871,6 +903,8 @@ def on_update_capcut_preview(
 def run_final_render(
     plan: Optional[EditPlan],
     selected_labels: List[str],
+    split_multi: bool,
+    max_batch_sec: float,
     crop_mode_label: str,
     crop_zoom_pct: float,
     crop_pan_x_pct: float,
@@ -920,25 +954,38 @@ def run_final_render(
         upscale_factor=int(anime_scale),
     )
 
-    out_name = f"autoclip_{int(time.time())}.mp4"
-    out_path = get_output_dir() / out_name
+    if split_multi and plan.total_duration > float(max_batch_sec):
+        batches = split_plan_into_batches(plan, max_batch_sec=float(max_batch_sec))
+    else:
+        batches = [plan]
 
-    def _cb(frac: float, msg: str):
-        progress(frac, desc=msg)
+    ts = int(time.time())
+    rendered_paths: List[str] = []
+    out_dir = get_output_dir()
 
-    render_edit_plan(
-        plan=plan,
-        output_path=out_path,
-        crop_mode=crop_mode,
-        crop_zoom=float(crop_zoom_pct) / 100.0,
-        crop_pan_x=float(crop_pan_x_pct) / 100.0,
-        crop_pan_y=float(crop_pan_y_pct) / 100.0,
-        watermark=wm_cfg,
-        anime_enhance=anime_cfg,
-        keep_original_audio=bool(keep_orig_audio),
-        orig_audio_volume=float(orig_audio_vol),
-        progress_cb=_cb,
-    )
+    for b_idx, batch_plan in enumerate(batches, start=1):
+        suffix_part = f"_part{b_idx:02d}" if len(batches) > 1 else ""
+        out_path = out_dir / f"autoclip_{ts}{suffix_part}.mp4"
+
+        def _cb(frac: float, msg: str, bi=b_idx, bt=len(batches)):
+            overall = ((bi - 1) + frac) / max(1, bt)
+            prefix = f"[Ролик {bi}/{bt}] " if bt > 1 else ""
+            progress(overall, desc=f"{prefix}{msg}")
+
+        render_edit_plan(
+            plan=batch_plan,
+            output_path=out_path,
+            crop_mode=crop_mode,
+            crop_zoom=float(crop_zoom_pct) / 100.0,
+            crop_pan_x=float(crop_pan_x_pct) / 100.0,
+            crop_pan_y=float(crop_pan_y_pct) / 100.0,
+            watermark=wm_cfg,
+            anime_enhance=anime_cfg,
+            keep_original_audio=bool(keep_orig_audio),
+            orig_audio_volume=float(orig_audio_vol),
+            progress_cb=_cb,
+        )
+        rendered_paths.append(str(out_path))
 
     extras = []
     if anime_mode != "Выкл":
@@ -946,7 +993,18 @@ def run_final_render(
     if wm_mode != "Выкл":
         extras.append(f"Водяной знак: `{wm_mode}` ({len(boxes)} обл.)")
     suffix = (" | " + " | ".join(extras)) if extras else ""
-    return str(out_path), f"Видео готово: `{out_path}`{suffix}"
+
+    if len(rendered_paths) > 1:
+        files_md = "\n".join(f"- Ролик #{i + 1}: `{p}`" for i, p in enumerate(rendered_paths))
+        status_txt = f"✅ **Собрано {len(rendered_paths)} роликов**{suffix}:\n{files_md}"
+    else:
+        status_txt = f"✅ Видео готово: `{rendered_paths[0]}`{suffix}"
+
+    return (
+        rendered_paths[0],
+        gr.update(choices=rendered_paths, value=rendered_paths[0], visible=len(rendered_paths) > 1),
+        status_txt,
+    )
 
 
 def build_ui() -> gr.Blocks:
@@ -1174,8 +1232,22 @@ def build_ui() -> gr.Blocks:
                             show_label=False,
                         )
                     with gr.Column(scale=1):
-                        gr.HTML(_tip("Длительность (сек)", "Сколько секунд должно идти готовое видео: 30–60 сек для Shorts, 300–900 сек (5–15 мин) для YouTube."))
+                        gr.HTML(_tip("Общая длительность подборки", "Двигайте ползунок влево/вправо — по центру сразу видно время в формате мин:сек (00:00 — 02:45). Если включить пакетную разбивку ниже, программа сама нарежет несколько Shorts подряд!"))
+                        duration_badge_html = gr.HTML(_format_duration_badge(45))
                         duration_slider = gr.Slider(minimum=10, maximum=900, value=45, step=5, show_label=False)
+
+                with gr.Row():
+                    split_multi_cb = gr.Checkbox(
+                        value=True,
+                        label="📦 Авто-разбивка на несколько Shorts/роликов (если суммарное время больше лимита)",
+                    )
+                    max_batch_sl = gr.Slider(
+                        minimum=15,
+                        maximum=180,
+                        value=58,
+                        step=1,
+                        label="Макс. длина одного ролика при разбивке (сек, для Shorts = 58с)",
+                    )
 
                 with gr.Accordion("✂️ Выбрать рабочие участки видео ползунками (по умолчанию — весь ролик)", open=False):
                     gr.HTML(_tip("Ограничение диапазона", "Сдвиньте ползунки От и До, чтобы нарезать только нужную часть фильма (например, без титров)."))
@@ -1200,6 +1272,7 @@ def build_ui() -> gr.Blocks:
                         gr.HTML(_tip("Что делает кнопка 2", "Склеивает выбранные сцены в MP4, применяет реставрацию аниме, кроп, удаление водяного знака и сводит музыку."))
 
                 status_md = gr.Markdown("")
+                plan_summary_md = gr.Markdown("")
                 dynamics_plot = gr.Plot(label="График динамики и выбранные моменты")
 
                 with gr.Accordion("🎞️ Выбранные сцены — кликните по кадру для просмотра, подрезки, перестановки (←/→/Tab/ЛКМ), Delete / Ctrl+Z", open=True):
@@ -1241,7 +1314,7 @@ def build_ui() -> gr.Blocks:
                                     elem_id="btn-undo-clip",
                                 )
                         with gr.Column(scale=2):
-                            clip_inspector_md = gr.Markdown("Кликните по любой картинке слева, чтобы посмотреть и подрезать этот фрагмент.")
+                            clip_inspector_md = gr.Markdown("👆 Просто **кликните ЛКМ** по любой картинке слева — фрагмент сразу откроется здесь для просмотра и подрезки.")
                             clip_preview_video = gr.Video(
                                 label="🎬 Мини-просмотр выбранного момента",
                                 height=220,
@@ -1253,6 +1326,7 @@ def build_ui() -> gr.Blocks:
                             with gr.Row():
                                 nudge_s_minus = gr.Button("⏪ Начало -1с", size="sm")
                                 nudge_s_plus = gr.Button("⏩ Начало +1с", size="sm")
+                            with gr.Row():
                                 nudge_e_minus = gr.Button("⏪ Конец -1с", size="sm")
                                 nudge_e_plus = gr.Button("⏩ Конец +1с", size="sm")
                             apply_trim_btn = gr.Button("✅ Применить границы и обновить мини-видео", variant="primary", size="sm")
@@ -1260,6 +1334,12 @@ def build_ui() -> gr.Blocks:
                     with gr.Accordion("☑️ Список галочек всех сцен", open=False):
                         scene_checkboxes = gr.CheckboxGroup(label="Активные сцены", choices=[], value=[])
 
+                rendered_batch_dd = gr.Dropdown(
+                    label="🎞️ Готовые ролики (выберите любой для просмотра)",
+                    choices=[],
+                    value=None,
+                    visible=False,
+                )
                 output_video = gr.Video(label="Готовый ролик")
 
         # === EVENTS ===
@@ -1425,10 +1505,28 @@ def build_ui() -> gr.Blocks:
             outputs=[state_ranges, ranges_list_md],
         )
 
-        format_dd.change(fn=lambda fmt: FORMAT_PRESETS[fmt].default_duration, inputs=[format_dd], outputs=[duration_slider])
+        def _on_format_change(fmt: str):
+            d = FORMAT_PRESETS[fmt].default_duration
+            return d, _format_duration_badge(d)
+
+        format_dd.change(fn=_on_format_change, inputs=[format_dd], outputs=[duration_slider, duration_badge_html])
+        duration_slider.input(fn=_format_duration_badge, inputs=[duration_slider], outputs=[duration_badge_html])
+        duration_slider.change(fn=_format_duration_badge, inputs=[duration_slider], outputs=[duration_badge_html])
+
+        for b_ctrl in (split_multi_cb, max_batch_sl):
+            b_ctrl.change(
+                fn=_format_plan_summary_md,
+                inputs=[state_plan, split_multi_cb, max_batch_sl],
+                outputs=[plan_summary_md],
+            )
+
+        def _analyze_with_summary(*args):
+            split_m, max_b = args[-2], args[-1]
+            res = run_analysis_and_plan(*args[:-2])
+            return (*res, _format_plan_summary_md(res[0], split_m, max_b))
 
         analyze_btn.click(
-            fn=run_analysis_and_plan,
+            fn=_analyze_with_summary,
             inputs=[
                 video_input,
                 music_input,
@@ -1440,6 +1538,8 @@ def build_ui() -> gr.Blocks:
                 duration_slider,
                 speech_guard_cb,
                 dedup_sl,
+                split_multi_cb,
+                max_batch_sl,
             ],
             outputs=[
                 state_plan,
@@ -1452,6 +1552,7 @@ def build_ui() -> gr.Blocks:
                 scene_gallery,
                 scene_checkboxes,
                 status_md,
+                plan_summary_md,
             ],
         )
 
@@ -1560,11 +1661,15 @@ def build_ui() -> gr.Blocks:
 
         demo.load(fn=None, js=HOTKEYS_JS)
 
+        rendered_batch_dd.change(fn=lambda p: p, inputs=[rendered_batch_dd], outputs=[output_video])
+
         render_btn.click(
             fn=run_final_render,
             inputs=[
                 state_plan,
                 scene_checkboxes,
+                split_multi_cb,
+                max_batch_sl,
                 crop_mode_dd,
                 crop_zoom_sl,
                 crop_pan_x_sl,
@@ -1583,7 +1688,7 @@ def build_ui() -> gr.Blocks:
                 keep_orig_audio_cb,
                 orig_audio_vol_sl,
             ],
-            outputs=[output_video, status_md],
+            outputs=[output_video, rendered_batch_dd, status_md],
         )
 
     return demo
@@ -1591,4 +1696,5 @@ def build_ui() -> gr.Blocks:
 
 if __name__ == "__main__":
     ui = build_ui()
-    ui.launch(inbrowser=True, server_name="127.0.0.1")
+    allowed = [str(BASE_DIR), str(get_storage_root()), str(get_output_dir())]
+    ui.launch(inbrowser=True, server_name="127.0.0.1", allowed_paths=allowed)
