@@ -331,6 +331,16 @@ def test_clip_preview_and_undo_snapshot(synthetic_media, tmp_path):
     _restore_snapshot(plan, snap)
     assert plan.clips[0].enabled is True and plan.clips[0].start == orig_start
 
+    # Test scene reordering + undo order restoration
+    if len(plan.clips) >= 2:
+        from app import on_move_selected_clip
+
+        orig_order = [c.clip_id for c in plan.clips]
+        plan2, stack, _, _, _, _ = on_move_selected_clip(plan, orig_order[0], 1, [], av, None)
+        assert [c.clip_id for c in plan2.clips[:2]] == [orig_order[1], orig_order[0]]
+        _restore_snapshot(plan2, stack[-1])
+        assert [c.clip_id for c in plan2.clips] == orig_order
+
 
 def test_capcut_preview_and_zoom_pan_filter():
     from core.smart_crop import build_crop_filter, render_capcut_preview_frame

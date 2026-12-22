@@ -128,6 +128,12 @@ HOTKEYS_JS = """
 () => {
     if (window.__autoclipHotkeysBound) return;
     window.__autoclipHotkeysBound = true;
+
+    const clickBtn = (sel) => {
+        const el = document.querySelector(sel + " button, " + sel);
+        if (el) el.click();
+    };
+
     document.addEventListener("keydown", (e) => {
         const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
         if (tag === "input" || tag === "textarea" || (document.activeElement && document.activeElement.isContentEditable)) {
@@ -135,20 +141,50 @@ HOTKEYS_JS = """
         }
         // Delete key -> delete currently selected scene
         if (e.key === "Delete") {
-            const delBtn = document.querySelector("#btn-delete-clip button, #btn-delete-clip");
-            if (delBtn) {
-                e.preventDefault();
-                delBtn.click();
-            }
+            e.preventDefault();
+            clickBtn("#btn-delete-clip");
             return;
         }
         // Ctrl+Z or Ctrl+Я (Russian layout) -> Undo
         if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.code === "KeyZ" || e.key.toLowerCase() === "z" || e.key.toLowerCase() === "я")) {
-            const undoBtn = document.querySelector("#btn-undo-clip button, #btn-undo-clip");
-            if (undoBtn) {
+            e.preventDefault();
+            clickBtn("#btn-undo-clip");
+            return;
+        }
+        // ArrowLeft or Shift+Tab -> move selected scene left
+        if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) {
+            const hasSelected = document.querySelector("#scene-gallery .selected, #scene-gallery [aria-selected='true']");
+            if (hasSelected) {
                 e.preventDefault();
-                undoBtn.click();
+                clickBtn("#btn-move-left");
             }
+            return;
+        }
+        // ArrowRight or Tab -> move selected scene right
+        if (e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) {
+            const hasSelected = document.querySelector("#scene-gallery .selected, #scene-gallery [aria-selected='true']");
+            if (hasSelected) {
+                e.preventDefault();
+                clickBtn("#btn-move-right");
+            }
+        }
+    });
+
+    // Left-click horizontal drag on a gallery card -> move scene left/right
+    let dragStartX = null;
+    document.addEventListener("mousedown", (e) => {
+        if (e.button === 0 && e.target && e.target.closest("#scene-gallery")) {
+            dragStartX = e.clientX;
+        } else {
+            dragStartX = null;
+        }
+    });
+    document.addEventListener("mouseup", (e) => {
+        if (dragStartX === null) return;
+        const dx = e.clientX - dragStartX;
+        dragStartX = null;
+        if (Math.abs(dx) >= 55 && e.target && e.target.closest("#scene-gallery")) {
+            clickBtn(dx < 0 ? "#btn-move-left" : "#btn-move-right");
         }
     });
 }
@@ -490,10 +526,15 @@ def _snapshot_plan(plan: EditPlan) -> List[Tuple[int, float, float, bool]]:
 
 
 def _restore_snapshot(plan: EditPlan, snap: List[Tuple[int, float, float, bool]]) -> None:
-    by_id = {cid: (s, e, en) for cid, s, e, en in snap}
-    for c in plan.clips:
-        if c.clip_id in by_id:
-            c.start, c.end, c.enabled = by_id[c.clip_id]
+    clip_map = {c.clip_id: c for c in plan.clips}
+    restored = []
+    for cid, s, e, en in snap:
+        if cid in clip_map:
+            c = clip_map[cid]
+            c.start, c.end, c.enabled = s, e, en
+            restored.append(c)
+    if restored:
+        plan.clips = restored
 
 
 def _build_gallery_and_choices(plan: EditPlan):
@@ -519,23 +560,36 @@ def _render_preview_for_clip(clip) -> Optional[str]:
     return str(built) if built else None
 
 
-def on_scene_selected(plan: Optional[EditPlan], evt: gr.SelectData):
-    """When user clicks a scene card: outline it, play its mini-video, and populate Start/End trim controls."""
+def on_scene_selected(
+    plan: Optional[EditPlan],
+    format_key: str,
+    crop_mode_label: str,
+    zoom_pct: float,
+    pan_x_pct: float,
+    pan_y_pct: float,
+    evt: gr.SelectData,
+):
+    """When user clicks a scene card: outline it, play its mini-video, sync CapCut preview & populate trim sliders."""
     if plan is None or not plan.clips:
-        return -1, None, gr.update(), gr.update(), "Сначала нажмите «1. Найти лучшие сцены»."
+        return -1, None, gr.update(), gr.update(), "Сначала нажмите «1. Найти лучшие сцены».", gr.update(), gr.update()
     enabled = [c for c in plan.clips if c.enabled]
     idx = int(evt.index) if evt and evt.index is not None else -1
     if idx < 0 or idx >= len(enabled):
-        return -1, None, gr.update(), gr.update(), "Выберите сцену кликом по картинке."
+        return -1, None, gr.update(), gr.update(), "Выберите сцену кликом по картинке.", gr.update(), gr.update()
 
     clip = enabled[idx]
     vinfo = probe_video(clip.video_path)
     max_dur = max(clip.end + 1.0, round(vinfo.duration, 1))
     preview_path = _render_preview_for_clip(clip)
+
+    # Sync CapCut live preview to this specific scene's middle frame
+    scene_frame = extract_frame_at(clip.video_path, 0.5 * (clip.start + clip.end))
+    cc_prev = on_update_capcut_preview(scene_frame, format_key, crop_mode_label, zoom_pct, pan_x_pct, pan_y_pct)
+
     info_md = (
-        f"**Выбрана сцена #{clip.clip_id}** (`{Path(clip.video_path).name}`) | "
+        f"**Выбрана сцена #{clip.clip_id}** (позиция **{idx + 1}/{len(enabled)}**, `{Path(clip.video_path).name}`) | "
         f"`{format_time(clip.start)} — {format_time(clip.end)}` (**{clip.duration:.1f}с**) | "
-        "Нажмите **`Delete`** чтобы удалить сцену, **`Ctrl+Z` / `Ctrl+Я`** чтобы вернуть назад."
+        "**`←`/`→` или `Tab`** — сдвиг | **`Delete`** — удалить | **`Ctrl+Z/Я`** — отмена."
     )
     return (
         clip.clip_id,
@@ -543,6 +597,50 @@ def on_scene_selected(plan: Optional[EditPlan], evt: gr.SelectData):
         gr.update(minimum=0.0, maximum=max_dur, value=round(clip.start, 2), step=0.1),
         gr.update(minimum=0.0, maximum=max_dur, value=round(clip.end, 2), step=0.1),
         info_md,
+        scene_frame,
+        cc_prev,
+    )
+
+
+def on_move_selected_clip(
+    plan: Optional[EditPlan],
+    selected_clip_id: int,
+    direction: int,
+    undo_stack: List,
+    analyzed_first: Optional[AnalyzedVideo],
+    music_cached: Optional[MusicAnalysis],
+):
+    """Move selected scene left (-1) or right (+1) among enabled clips with full undo support."""
+    if plan is None or selected_clip_id < 0:
+        return plan, undo_stack, gr.update(), gr.update(), gr.update(), "Кликните по сцене в галерее, чтобы её переставить."
+
+    enabled_indices = [i for i, c in enumerate(plan.clips) if c.enabled]
+    pos = next((k for k, idx in enumerate(enabled_indices) if plan.clips[idx].clip_id == selected_clip_id), -1)
+    if pos < 0:
+        return plan, undo_stack, gr.update(), gr.update(), gr.update(), "Выбранная сцена не найдена."
+
+    new_pos = pos + int(direction)
+    if new_pos < 0 or new_pos >= len(enabled_indices):
+        edge = "в самом начале" if direction < 0 else "в самом конце"
+        return plan, undo_stack, gr.update(), gr.update(), gr.update(), f"Сцена #{selected_clip_id} уже {edge} списка."
+
+    new_stack = list(undo_stack or []) + [_snapshot_plan(plan)]
+    i_a, i_b = enabled_indices[pos], enabled_indices[new_pos]
+    plan.clips[i_a], plan.clips[i_b] = plan.clips[i_b], plan.clips[i_a]
+
+    gallery_items, choices = _build_gallery_and_choices(plan)
+    fig = _plot_dynamics(analyzed_first, music_cached, plan) if analyzed_first is not None else gr.update()
+    msg = (
+        f"🔀 Сцена **#{selected_clip_id}** перемещена на позицию **{new_pos + 1}/{len(enabled_indices)}** "
+        "(можно отменить через `Ctrl+Z / Я`)."
+    )
+    return (
+        plan,
+        new_stack,
+        gallery_items,
+        gr.update(choices=choices, value=choices),
+        fig,
+        msg,
     )
 
 
@@ -1104,12 +1202,12 @@ def build_ui() -> gr.Blocks:
                 status_md = gr.Markdown("")
                 dynamics_plot = gr.Plot(label="График динамики и выбранные моменты")
 
-                with gr.Accordion("🎞️ Выбранные сцены — кликните по кадру для просмотра, подрезки, Delete / Ctrl+Z", open=True):
-                    gr.HTML(_tip("Интерактивный редактор сцен", "Нажмите ЛКМ по любому кадру — он обведётся синей рамкой и откроется мини-видео справа. Там можно подтянуть начало/конец, удалить клавишей Delete или вернуть назад через Ctrl+Z / Ctrl+Я."))
+                with gr.Accordion("🎞️ Выбранные сцены — кликните по кадру для просмотра, подрезки, перестановки (←/→/Tab/ЛКМ), Delete / Ctrl+Z", open=True):
+                    gr.HTML(_tip("Интерактивный редактор сцен", "ЛКМ по кадру выделяет его синей рамкой, открывает мини-видео и обновляет превью CapCut. Перестановка: потяните ЛКМ влево/вправо, нажмите ← / → или Tab. Удалить: Delete. Отмена: Ctrl+Z / Ctrl+Я."))
                     with gr.Row():
                         with gr.Column(scale=3):
                             scene_gallery = gr.Gallery(
-                                label="Лента сцен (кликните для просмотра и правки)",
+                                label="Лента сцен (кликните для просмотра, потяните ЛКМ или ←/→/Tab для перестановки)",
                                 elem_id="scene-gallery",
                                 columns=4,
                                 height=280,
@@ -1118,14 +1216,26 @@ def build_ui() -> gr.Blocks:
                                 preview=False,
                             )
                             with gr.Row():
+                                move_left_btn = gr.Button(
+                                    "⬅️ Влево (← / Shift+Tab)",
+                                    variant="secondary",
+                                    size="sm",
+                                    elem_id="btn-move-left",
+                                )
+                                move_right_btn = gr.Button(
+                                    "➡️ Вправо (→ / Tab)",
+                                    variant="secondary",
+                                    size="sm",
+                                    elem_id="btn-move-right",
+                                )
                                 delete_clip_btn = gr.Button(
-                                    "🗑️ Удалить выбранную (Delete)",
+                                    "🗑️ Удалить (Del)",
                                     variant="stop",
                                     size="sm",
                                     elem_id="btn-delete-clip",
                                 )
                                 undo_clip_btn = gr.Button(
-                                    "↩️ Отменить (Ctrl+Z / Я)",
+                                    "↩️ Отменить (Ctrl+Z/Я)",
                                     variant="secondary",
                                     size="sm",
                                     elem_id="btn-undo-clip",
@@ -1345,17 +1455,29 @@ def build_ui() -> gr.Blocks:
             ],
         )
 
-        # Interactive scene selection, trimming, Delete & Ctrl+Z / Ctrl+Я undo
+        # Interactive scene selection, trimming, reordering (←/→/Tab/drag), Delete & Ctrl+Z / Ctrl+Я undo
         scene_gallery.select(
             fn=on_scene_selected,
-            inputs=[state_plan],
+            inputs=[state_plan, format_dd, crop_mode_dd, crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl],
             outputs=[
                 state_selected_clip_id,
                 clip_preview_video,
                 clip_start_sl,
                 clip_end_sl,
                 clip_inspector_md,
+                state_preview_frame,
+                capcut_preview_img,
             ],
+        )
+        move_left_btn.click(
+            fn=lambda p, cid, st, av, ma: on_move_selected_clip(p, cid, -1, st, av, ma),
+            inputs=[state_plan, state_selected_clip_id, state_undo_stack, state_analyzed_first, state_music_analysis],
+            outputs=[state_plan, state_undo_stack, scene_gallery, scene_checkboxes, dynamics_plot, clip_inspector_md],
+        )
+        move_right_btn.click(
+            fn=lambda p, cid, st, av, ma: on_move_selected_clip(p, cid, 1, st, av, ma),
+            inputs=[state_plan, state_selected_clip_id, state_undo_stack, state_analyzed_first, state_music_analysis],
+            outputs=[state_plan, state_undo_stack, scene_gallery, scene_checkboxes, dynamics_plot, clip_inspector_md],
         )
         nudge_s_minus.click(
             fn=lambda s, e: on_nudge_trim(s, e, -1.0, 0.0),
