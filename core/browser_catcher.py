@@ -96,6 +96,42 @@ class CapturedStream:
         return self.est_duration_sec is not None and 0 < self.est_duration_sec < 45.0
 
     @property
+    def is_master_without_duration(self) -> bool:
+        return self.stream_type == "HLS (.m3u8)" and (self.est_duration_sec is None or self.est_duration_sec <= 0)
+
+
+def select_unique_streams(streams: List[CapturedStream]) -> List[CapturedStream]:
+    """Pick smart default streams: skip <45s ads, skip master manifests if media streams exist, and dedupe same-duration streams (keeping latest)."""
+    if not streams:
+        return []
+
+    non_ads = [s for s in streams if not s.is_likely_ad]
+    if not non_ads:
+        return list(streams)
+
+    # If we have actual media playlists with duration, skip duplicate master manifests by default
+    with_dur = [s for s in non_ads if not s.is_master_without_duration]
+    pool = with_dur if with_dur else non_ads
+
+    # Deduplicate streams with nearly identical (page_title, duration ±3s), keeping the LATEST (usually higher quality)
+    selected: List[CapturedStream] = []
+    for st in pool:
+        replaced = False
+        if st.est_duration_sec is not None and st.est_duration_sec > 0:
+            for i, prev in enumerate(selected):
+                if (
+                    prev.est_duration_sec is not None
+                    and sanitize_filename(prev.page_title) == sanitize_filename(st.page_title)
+                    and abs(prev.est_duration_sec - st.est_duration_sec) <= 3.0
+                ):
+                    selected[i] = st  # keep latest quality switch
+                    replaced = True
+                    break
+        if not replaced:
+            selected.append(st)
+    return selected
+
+    @property
     def display_label(self) -> str:
         host = urlparse(self.url).hostname or "stream"
         clean_title = sanitize_filename(self.page_title)[:40] or "video"
@@ -164,8 +200,22 @@ class BrowserStreamCatcher:
         self._nav_queue: List[str] = []
         self._captured: List[CapturedStream] = []
         self._seen_urls: set[str] = set()
+        self._downloaded_urls: set[str] = set()
+        self._downloading: bool = False
         self._status: str = "Браузер не запущен."
         self._running: bool = False
+
+    @property
+    def is_downloading(self) -> bool:
+        return self._downloading
+
+    def mark_downloaded(self, url: str) -> None:
+        with self._lock:
+            self._downloaded_urls.add(url)
+
+    def is_already_downloaded(self, url: str) -> bool:
+        with self._lock:
+            return url in self._downloaded_urls
 
     @property
     def is_running(self) -> bool:
@@ -410,129 +460,193 @@ class BrowserStreamCatcher:
             self._running = False
 
 
+def _find_existing_duplicate_file(
+    output_dir: Path,
+    base_name: str,
+    est_duration_sec: Optional[float],
+) -> Optional[Path]:
+    """Check if a playable video with the same title prefix and duration (±3s) already exists."""
+    if not output_dir.exists() or not est_duration_sec or est_duration_sec <= 0:
+        return None
+    for existing in output_dir.glob(f"{base_name}_ep*.mp4"):
+        if ".f" in existing.name:
+            continue
+        try:
+            info = probe_video(str(existing))
+            if info.duration > 0 and abs(info.duration - est_duration_sec) <= 3.0:
+                return existing
+        except Exception:
+            continue
+    return None
+
+
 def download_captured_streams(
     streams: List[CapturedStream],
     output_dir: Path,
     progress_cb: Optional[Callable[[float, str], None]] = None,
-) -> Tuple[List[Path], List[Tuple[str, str]]]:
-    """Download captured .m3u8/.mp4 streams sequentially (1 by 1 to avoid CDN rate limits)."""
+    catcher: Optional[BrowserStreamCatcher] = None,
+) -> Tuple[List[Path], List[Tuple[str, str]], List[str]]:
+    """Download captured .m3u8/.mp4 streams sequentially with duplicate protection & live progress."""
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg_path = get_ffmpeg_exe()
 
     succeeded: List[Path] = []
     failed: List[Tuple[str, str]] = []
-    total = len(streams)
+    skipped: List[str] = []
 
-    for i, st in enumerate(streams, start=1):
-        base_name = sanitize_filename(st.page_title)
-        out_file = output_dir / f"{base_name}_ep{st.index:02d}.mp4"
-        # Ensure unique filename so episodes never overwrite each other
-        suffix_n = 1
-        while out_file.exists():
-            out_file = output_dir / f"{base_name}_ep{st.index:02d}_{suffix_n}.mp4"
-            suffix_n += 1
+    if catcher is not None:
+        if catcher.is_downloading:
+            return [], [], ["Загрузка уже выполняется — дождитесь окончания текущей очереди."]
+        catcher._downloading = True
 
-        def _hook(d: Dict):
-            if d.get("status") == "downloading" and progress_cb:
-                tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                dl = d.get("downloaded_bytes") or 0
-                frac = (dl / tot) if tot > 0 else 0.0
-                progress_cb(((i - 1) + frac) / max(1, total), f"Скачивание серии {i}/{total} ({frac * 100:.0f}%)...")
+    try:
+        # Deduplicate URLs within this batch
+        unique_batch: List[CapturedStream] = []
+        batch_urls: set[str] = set()
+        for st in streams:
+            if st.url in batch_urls:
+                skipped.append(f"{st.display_label} (дубль в очереди)")
+                continue
+            if catcher is not None and catcher.is_already_downloaded(st.url):
+                skipped.append(f"{st.display_label} (уже скачано в этой сессии)")
+                continue
+            batch_urls.add(st.url)
+            unique_batch.append(st)
 
-        headers: Dict[str, str] = {"Accept": "*/*"}
-        if st.referer:
-            headers["Referer"] = st.referer
-        if st.origin:
-            headers["Origin"] = st.origin
-        elif st.referer:
-            parsed_ref = urlparse(st.referer)
-            if parsed_ref.scheme and parsed_ref.netloc:
-                headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
-        if st.user_agent:
-            headers["User-Agent"] = st.user_agent
-        if st.cookie:
-            headers["Cookie"] = st.cookie
+        total = len(unique_batch)
 
-        # 1) For HLS (.m3u8) without discontinuity, try direct FFmpeg stream copy first
-        downloaded_ok = False
-        last_error = ""
-        if st.stream_type == "HLS (.m3u8)" and not st.has_discontinuity:
-            if progress_cb:
-                progress_cb((i - 1) / max(1, total), f"Скачивание HLS через FFmpeg ({i}/{total})...")
-            ok_ff, err_ff = _download_hls_with_ffmpeg(ffmpeg_path, st.url, out_file, headers)
-            if ok_ff:
-                # Verify downloaded file isn't truncated compared to playlist duration
-                try:
-                    actual_dur = probe_video(str(out_file)).duration
-                except Exception:
-                    actual_dur = 0.0
-                if st.est_duration_sec and st.est_duration_sec > 60 and actual_dur < st.est_duration_sec * 0.5:
-                    last_error = f"FFmpeg оборвался на {actual_dur:.0f}с из {st.est_duration_sec:.0f}с"
-                else:
-                    succeeded.append(out_file)
-                    downloaded_ok = True
-            else:
-                last_error = err_ff
+        for i, st in enumerate(unique_batch, start=1):
+            base_name = sanitize_filename(st.page_title)
 
-        # 2) Fallback (or primary for MP4/DASH): yt-dlp with IPv4, 60s timeout & full headers
-        if not downloaded_ok:
-            # Use %(ext)s template so yt-dlp merges separate video+audio tracks cleanly into .mp4
-            stem_tmpl = str(out_file.with_suffix("")) + ".%(ext)s"
-            opts = {
-                "format": "bestvideo+bestaudio/best",
-                "outtmpl": stem_tmpl,
-                "merge_output_format": "mp4",
-                "ffmpeg_location": ffmpeg_path,
-                "http_headers": headers,
-                "socket_timeout": 60,
-                "source_address": "0.0.0.0",
-                "retries": 5,
-                "fragment_retries": 5,
-                "concurrent_fragment_downloads": 4,
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
-                "progress_hooks": [_hook],
-            }
+            # Check if a matching playable episode already exists on disk
+            dup_file = _find_existing_duplicate_file(output_dir, base_name, st.est_duration_sec)
+            if dup_file is not None:
+                skipped.append(f"{st.display_label} (уже есть файл `{dup_file.name}`)")
+                if catcher is not None:
+                    catcher.mark_downloaded(st.url)
+                continue
 
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([st.url])
-                final_candidate = out_file if out_file.exists() else None
-                if final_candidate is None:
-                    cands = [p for p in output_dir.glob(f"{out_file.stem}.*") if ".f" not in p.name]
-                    final_candidate = cands[0] if cands else None
+            out_file = output_dir / f"{base_name}_ep{st.index:02d}.mp4"
+            suffix_n = 1
+            while out_file.exists():
+                out_file = output_dir / f"{base_name}_ep{st.index:02d}_{suffix_n}.mp4"
+                suffix_n += 1
 
-                if final_candidate and _is_playable_video(final_candidate):
-                    succeeded.append(final_candidate)
-                else:
-                    # Clean up unplayable/encrypted split fragments
-                    for leftover in output_dir.glob(f"{out_file.stem}*"):
-                        try:
-                            leftover.unlink()
-                        except Exception:
-                            pass
-                    failed.append(
-                        (
-                            st.display_label,
-                            "Поток зашифрован (DRM/нестандартное шифрование плеера) или повреждён. "
-                            "Попробуйте переключить плеер на сайте на другой источник (например, Sibnet, VK, Kodik, AniLibria).",
-                        )
+            def _hook(d: Dict):
+                if d.get("status") == "downloading" and progress_cb:
+                    tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                    dl = d.get("downloaded_bytes") or 0
+                    frac = (dl / tot) if tot > 0 else 0.0
+                    mb = dl / (1024 * 1024)
+                    progress_cb(
+                        ((i - 1) + frac) / max(1, total),
+                        f"Скачивание серии {i}/{total}: {mb:.1f} МБ ({frac * 100:.0f}%)...",
                     )
-            except Exception as exc:
-                clean_err = _ANSI_RE.sub("", str(exc)).strip()
-                if last_error:
-                    clean_err = f"{clean_err} | FFmpeg: {last_error}"
-                failed.append((st.display_label, clean_err))
 
-        # Gentle pause between episodes to avoid CDN 429 rate limiting
-        if i < total:
-            time.sleep(1.0)
+            headers: Dict[str, str] = {"Accept": "*/*"}
+            if st.referer:
+                headers["Referer"] = st.referer
+            if st.origin:
+                headers["Origin"] = st.origin
+            elif st.referer:
+                parsed_ref = urlparse(st.referer)
+                if parsed_ref.scheme and parsed_ref.netloc:
+                    headers["Origin"] = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+            if st.user_agent:
+                headers["User-Agent"] = st.user_agent
+            if st.cookie:
+                headers["Cookie"] = st.cookie
 
-    if progress_cb:
-        progress_cb(1.0, f"Готово: скачано {len(succeeded)}/{total}")
-    return succeeded, failed
+            # 1) For HLS (.m3u8) without discontinuity, try direct FFmpeg stream copy first with live MB progress
+            downloaded_ok = False
+            last_error = ""
+            if st.stream_type == "HLS (.m3u8)" and not st.has_discontinuity:
+                def _ff_prog(mb_written: float) -> None:
+                    if progress_cb:
+                        progress_cb(
+                            (i - 0.5) / max(1, total),
+                            f"Скачивание серии {i}/{total} (FFmpeg): {mb_written:.1f} МБ...",
+                        )
+
+                ok_ff, err_ff = _download_hls_with_ffmpeg(
+                    ffmpeg_path, st.url, out_file, headers, on_mb_progress=_ff_prog
+                )
+                if ok_ff:
+                    try:
+                        actual_dur = probe_video(str(out_file)).duration
+                    except Exception:
+                        actual_dur = 0.0
+                    if st.est_duration_sec and st.est_duration_sec > 60 and actual_dur < st.est_duration_sec * 0.5:
+                        last_error = f"FFmpeg оборвался на {actual_dur:.0f}с из {st.est_duration_sec:.0f}с"
+                    else:
+                        succeeded.append(out_file)
+                        if catcher is not None:
+                            catcher.mark_downloaded(st.url)
+                        downloaded_ok = True
+                else:
+                    last_error = err_ff
+
+            # 2) Fallback (or primary for MP4/DASH): yt-dlp with IPv4, 60s timeout & full headers
+            if not downloaded_ok:
+                stem_tmpl = str(out_file.with_suffix("")) + ".%(ext)s"
+                opts = {
+                    "format": "bestvideo+bestaudio/best",
+                    "outtmpl": stem_tmpl,
+                    "merge_output_format": "mp4",
+                    "ffmpeg_location": ffmpeg_path,
+                    "http_headers": headers,
+                    "socket_timeout": 60,
+                    "source_address": "0.0.0.0",
+                    "retries": 5,
+                    "fragment_retries": 5,
+                    "concurrent_fragment_downloads": 4,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noprogress": True,
+                    "progress_hooks": [_hook],
+                }
+
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        ydl.download([st.url])
+                    final_candidate = out_file if out_file.exists() else None
+                    if final_candidate is None:
+                        cands = [p for p in output_dir.glob(f"{out_file.stem}.*") if ".f" not in p.name]
+                        final_candidate = cands[0] if cands else None
+
+                    if final_candidate and _is_playable_video(final_candidate):
+                        succeeded.append(final_candidate)
+                        if catcher is not None:
+                            catcher.mark_downloaded(st.url)
+                    else:
+                        for leftover in output_dir.glob(f"{out_file.stem}*"):
+                            try:
+                                leftover.unlink()
+                            except Exception:
+                                pass
+                        failed.append(
+                            (
+                                st.display_label,
+                                "Поток зашифрован (DRM/нестандартное шифрование плеера) или повреждён. "
+                                "Попробуйте переключить плеер на сайте на другой источник (например, Sibnet, VK, Kodik, AniLibria).",
+                            )
+                        )
+                except Exception as exc:
+                    clean_err = _ANSI_RE.sub("", str(exc)).strip()
+                    if last_error:
+                        clean_err = f"{clean_err} | FFmpeg: {last_error}"
+                    failed.append((st.display_label, clean_err))
+
+            if i < total:
+                time.sleep(1.0)
+
+        if progress_cb:
+            progress_cb(1.0, f"Готово: скачано {len(succeeded)}, пропущено дублей {len(skipped)}")
+        return succeeded, failed, skipped
+    finally:
+        if catcher is not None:
+            catcher._downloading = False
 
 
 def _is_playable_video(path: Path) -> bool:
@@ -551,8 +665,9 @@ def _download_hls_with_ffmpeg(
     m3u8_url: str,
     out_file: Path,
     headers: Dict[str, str],
+    on_mb_progress: Optional[Callable[[float], None]] = None,
 ) -> Tuple[bool, str]:
-    """Download an HLS .m3u8 stream directly with FFmpeg (fast remux, supports standard HLS AES-128)."""
+    """Download an HLS .m3u8 stream directly with FFmpeg (fast remux, live MB progress)."""
     header_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     cmd = [
         ffmpeg_path,
@@ -587,10 +702,22 @@ def _download_hls_with_ffmpeg(
         str(out_file),
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
-        if res.returncode == 0 and _is_playable_video(out_file):
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        start_t = time.time()
+        while proc.poll() is None:
+            if time.time() - start_t > 1800:
+                proc.kill()
+                return False, "таймаут скачивания (30 мин)"
+            if on_mb_progress and out_file.exists():
+                try:
+                    on_mb_progress(out_file.stat().st_size / (1024 * 1024))
+                except Exception:
+                    pass
+            time.sleep(1.2)
+        stderr_out = proc.stderr.read() if proc.stderr else ""
+        if proc.returncode == 0 and _is_playable_video(out_file):
             return True, ""
-        err = (res.stderr or "").strip()[-300:]
-        return False, err or f"exit code {res.returncode}"
+        err = stderr_out.strip()[-300:]
+        return False, err or f"exit code {proc.returncode}"
     except Exception as exc:
         return False, str(exc)

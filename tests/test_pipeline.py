@@ -295,3 +295,17 @@ def test_browser_catcher_stream_filtering():
     m3u8_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8"
     dur2, res2, _ = inspect_m3u8_text(m3u8_master)
     assert dur2 is None and "720p" in res2
+
+    # Verify smart duplicate selection (skips master manifests, ads, and duplicate same-duration streams)
+    from core.browser_catcher import CapturedStream, select_unique_streams
+
+    streams = [
+        CapturedStream(1, "https://a/1.m3u8", "", "", "Geo", "HLS (.m3u8)", 1.0, est_duration_sec=None),
+        CapturedStream(2, "https://a/2.m3u8", "", "", "Geo", "HLS (.m3u8)", 2.0, est_duration_sec=1620.0),
+        CapturedStream(3, "https://a/3.m3u8", "", "", "Geo", "HLS (.m3u8)", 3.0, est_duration_sec=None),
+        CapturedStream(4, "https://a/4.m3u8", "", "", "Geo", "HLS (.m3u8)", 4.0, est_duration_sec=1620.5),
+        CapturedStream(5, "https://a/5.m3u8", "", "", "Geo", "HLS (.m3u8)", 5.0, est_duration_sec=1658.0),
+        CapturedStream(6, "https://a/ad.m3u8", "", "", "Geo", "HLS (.m3u8)", 6.0, est_duration_sec=15.0),
+    ]
+    picked = select_unique_streams(streams)
+    assert [s.index for s in picked] == [4, 5]

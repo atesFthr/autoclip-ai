@@ -20,7 +20,11 @@ from config import (
     set_storage_root,
 )
 from core.anime_enhancer import AnimeEnhanceConfig, find_realesrgan_exe
-from core.browser_catcher import BrowserStreamCatcher, download_captured_streams
+from core.browser_catcher import (
+    BrowserStreamCatcher,
+    download_captured_streams,
+    select_unique_streams,
+)
 from core.downloader import (
     QUALITY_PRESETS,
     DownloadConfig,
@@ -261,11 +265,15 @@ def on_browser_open(urls_text: str):
 def on_browser_refresh():
     streams = BROWSER_CATCHER.get_captured()
     labels = [s.display_label for s in streams]
-    # Auto-select full episodes and skip obvious <45s pre-roll ads by default
-    default_selected = [s.display_label for s in streams if not s.is_likely_ad] or labels
+    # Smart auto-selection: skip <45s ads, skip master manifests, and dedupe same-duration streams
+    unique = select_unique_streams(streams)
+    default_selected = [s.display_label for s in unique if not BROWSER_CATCHER.is_already_downloaded(s.url)]
     msg = BROWSER_CATCHER.status
     if streams:
-        msg += f"\n\nНайдено потоков: **{len(streams)}**. Короткие (<45с, реклама) сняты с выбора автоматически."
+        msg += (
+            f"\n\nПоймано: **{len(streams)}** | Авто-выбрано уникальных серий: **{len(default_selected)}** "
+            "(оглавления без времени, реклама <45с и дубли с одинаковой длительностью сняты автоматически)."
+        )
     return msg, gr.update(choices=labels, value=default_selected)
 
 
@@ -292,7 +300,9 @@ def on_browser_download_selected(selected_labels: List[str], folder_path: str, p
     def _cb(frac: float, msg: str):
         progress(frac, desc=msg)
 
-    succeeded, failed = download_captured_streams(chosen, out_dir, progress_cb=_cb)
+    succeeded, failed, skipped = download_captured_streams(
+        chosen, out_dir, progress_cb=_cb, catcher=BROWSER_CATCHER
+    )
     videos, audios = list_media_in_folder(out_dir)
 
     lines = [f"Папка: `{out_dir.resolve()}`"]
@@ -300,6 +310,10 @@ def on_browser_download_selected(selected_labels: List[str], folder_path: str, p
         lines.append(f"**Скачано серий: {len(succeeded)}**")
         for p in succeeded:
             lines.append(f"- `{p.name}`")
+    if skipped:
+        lines.append(f"**Пропущено дублей ({len(skipped)}):**")
+        for s_msg in skipped:
+            lines.append(f"- ⏭️ {s_msg}")
     if failed:
         lines.append(f"**Ошибки ({len(failed)}):**")
         for lbl, err in failed:
