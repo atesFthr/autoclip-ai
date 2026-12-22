@@ -330,3 +330,17 @@ def test_clip_preview_and_undo_snapshot(synthetic_media, tmp_path):
     plan.clips[0].start = orig_start + 1.0
     _restore_snapshot(plan, snap)
     assert plan.clips[0].enabled is True and plan.clips[0].start == orig_start
+
+
+def test_capcut_preview_and_zoom_pan_filter():
+    from core.smart_crop import build_crop_filter, render_capcut_preview_frame
+
+    dummy = np.full((180, 320, 3), 120, dtype=np.uint8)
+    prev_9_16 = render_capcut_preview_frame(dummy, 1080, 1920, crop_mode="smart_track", zoom=1.4, pan_x=-0.3, pan_y=0.2)
+    assert prev_9_16.shape == (426, 240, 3)
+
+    prev_blur = render_capcut_preview_frame(dummy, 1080, 1920, crop_mode="blur_bg", zoom=0.9, pan_x=0.1, pan_y=-0.1)
+    assert prev_blur.shape == (426, 240, 3)
+
+    flt = build_crop_filter(1920, 1080, 1080, 1920, crop_mode="smart_track", zoom=1.5, pan_x=0.5, pan_y=-0.2)
+    assert "crop=" in flt and "scale=1080:1920" in flt

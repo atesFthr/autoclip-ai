@@ -24,6 +24,9 @@ def render_edit_plan(
     plan: EditPlan,
     output_path: Path,
     crop_mode: str = "smart_track",
+    crop_zoom: float = 1.0,
+    crop_pan_x: float = 0.0,
+    crop_pan_y: float = 0.0,
     watermark: Optional[WatermarkConfig] = None,
     anime_enhance: Optional[AnimeEnhanceConfig] = None,
     keep_original_audio: bool = True,
@@ -149,7 +152,17 @@ def render_edit_plan(
             elif anime_enhance and anime_enhance.mode == "Быстрая аниме-реставрация (FFmpeg)":
                 vf_parts.extend(build_anime_restore_filters(anime_enhance.strength))
 
-            crop_vf = build_crop_filter(eff_w, eff_h, dst_w, dst_h, crop_mode, center_x)
+            crop_vf = build_crop_filter(
+                eff_w,
+                eff_h,
+                dst_w,
+                dst_h,
+                crop_mode,
+                center_x,
+                zoom=crop_zoom,
+                pan_x=crop_pan_x,
+                pan_y=crop_pan_y,
+            )
 
             part_out = tmp / f"part_{idx:04d}.mp4"
             cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]

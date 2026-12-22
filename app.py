@@ -48,6 +48,7 @@ from core.media_utils import (
 )
 from core.music_analyzer import MusicAnalysis, analyze_music, prepare_music_track
 from core.renderer import render_edit_plan
+from core.smart_crop import render_capcut_preview_frame
 from core.vector_engine import VectorEngine
 from core.video_analyzer import AnalyzedVideo, analyze_video
 from core.watermark_remover import WatermarkConfig, extract_boxes_from_editor
@@ -745,10 +746,37 @@ def run_analysis_and_plan(
     )
 
 
+def on_update_capcut_preview(
+    frame_rgb,
+    format_key: str,
+    crop_mode_label: str,
+    zoom_pct: float,
+    pan_x_pct: float,
+    pan_y_pct: float,
+):
+    if frame_rgb is None:
+        return None
+    preset = FORMAT_PRESETS.get(format_key, FORMAT_PRESETS["Shorts / Reels (9:16)"])
+    crop_mode = "blur_bg" if "Размытый фон" in (crop_mode_label or "") else "smart_track"
+    return render_capcut_preview_frame(
+        frame_rgb=frame_rgb,
+        dst_w=preset.width,
+        dst_h=preset.height,
+        crop_mode=crop_mode,
+        zoom=float(zoom_pct) / 100.0,
+        pan_x=float(pan_x_pct) / 100.0,
+        pan_y=float(pan_y_pct) / 100.0,
+        show_guides=True,
+    )
+
+
 def run_final_render(
     plan: Optional[EditPlan],
     selected_labels: List[str],
     crop_mode_label: str,
+    crop_zoom_pct: float,
+    crop_pan_x_pct: float,
+    crop_pan_y_pct: float,
     anime_mode: str,
     anime_crop_4_3: bool,
     anime_native_fps: bool,
@@ -804,6 +832,9 @@ def run_final_render(
         plan=plan,
         output_path=out_path,
         crop_mode=crop_mode,
+        crop_zoom=float(crop_zoom_pct) / 100.0,
+        crop_pan_x=float(crop_pan_x_pct) / 100.0,
+        crop_pan_y=float(crop_pan_y_pct) / 100.0,
         watermark=wm_cfg,
         anime_enhance=anime_cfg,
         keep_original_audio=bool(keep_orig_audio),
@@ -839,6 +870,7 @@ def build_ui() -> gr.Blocks:
         state_music_analysis = gr.State(None)
         state_undo_stack = gr.State([])
         state_selected_clip_id = gr.State(-1)
+        state_preview_frame = gr.State(None)
         state_frame_shape = gr.State((1080, 1920))
         state_sidebar_open = gr.State(False)
 
@@ -869,15 +901,25 @@ def build_ui() -> gr.Blocks:
 
             gr.Markdown("---")
 
-            gr.HTML(_tip("📐 Кадрирование Shorts (9:16)", "«Авто-трекинг» держит героев и экшен в центре. «Размытый фон» сохраняет весь широкий кадр целиком."))
+            gr.HTML(_tip("📐 Кадрирование и масштаб (как в CapCut)", "Настройте размер и сдвиг кадра в реальном времени: картинка ниже показывает, как именно видео ляжет в экран телефона (9:16) или 16:9."))
             crop_mode_dd = gr.Dropdown(
                 choices=[
                     "Авто-трекинг объекта/лица (9:16 без пустых полей)",
                     "Размытый фон (весь широкий кадр по центру)",
                 ],
                 value="Авто-трекинг объекта/лица (9:16 без пустых полей)",
-                label="Как обрезать под вертикальный экран",
+                label="Режим рамки",
             )
+            capcut_preview_img = gr.Image(
+                label="📱 Живое превью кадра (как в CapCut)",
+                height=300,
+                interactive=False,
+            )
+            crop_zoom_sl = gr.Slider(50, 250, value=100, step=5, label="🔍 Масштаб / Zoom (%)")
+            with gr.Row():
+                crop_pan_x_sl = gr.Slider(-100, 100, value=0, step=5, label="↔️ Сдвиг X (%)")
+                crop_pan_y_sl = gr.Slider(-100, 100, value=0, step=5, label="↕️ Сдвиг Y (%)")
+            reset_crop_btn = gr.Button("↺ Сбросить масштаб и позицию", variant="secondary", size="sm")
 
             gr.Markdown("---")
 
@@ -1182,9 +1224,18 @@ def build_ui() -> gr.Blocks:
             inputs=[br_streams_cb, dl_folder_tb],
             outputs=[br_status_md, dl_videos_cb, dl_audios_cb],
         )
+        def _handle_video_change(files, fmt, cmode, zm, px, py):
+            r_s, r_e, s_r, info_m, f_s, f_e, wm_f, f_sh = on_videos_uploaded(files)
+            cc_prev = on_update_capcut_preview(f_s, fmt, cmode, zm, px, py)
+            return r_s, r_e, s_r, info_m, f_s, f_e, wm_f, f_sh, f_s, cc_prev
+
         send_vid_btn.click(
-            fn=send_videos_to_editor,
-            inputs=[dl_videos_cb],
+            fn=lambda vids, fmt, cmode, zm, px, py: (
+                vids,
+                *_handle_video_change(vids, fmt, cmode, zm, px, py),
+                gr.Tabs(selected="tab_editor"),
+            ),
+            inputs=[dl_videos_cb, format_dd, crop_mode_dd, crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl],
             outputs=[
                 video_input,
                 range_start_sl,
@@ -1195,6 +1246,8 @@ def build_ui() -> gr.Blocks:
                 preview_end_img,
                 wm_editor,
                 state_frame_shape,
+                state_preview_frame,
+                capcut_preview_img,
                 main_tabs,
             ],
         )
@@ -1206,8 +1259,8 @@ def build_ui() -> gr.Blocks:
 
         # Editor events
         video_input.change(
-            fn=on_videos_uploaded,
-            inputs=[video_input],
+            fn=_handle_video_change,
+            inputs=[video_input, format_dd, crop_mode_dd, crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl],
             outputs=[
                 range_start_sl,
                 range_end_sl,
@@ -1217,7 +1270,27 @@ def build_ui() -> gr.Blocks:
                 preview_end_img,
                 wm_editor,
                 state_frame_shape,
+                state_preview_frame,
+                capcut_preview_img,
             ],
+        )
+
+        # Live CapCut-style preview updates when moving zoom/pan/format/crop_mode
+        for ctrl in (crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl, crop_mode_dd, format_dd):
+            ctrl.change(
+                fn=on_update_capcut_preview,
+                inputs=[state_preview_frame, format_dd, crop_mode_dd, crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl],
+                outputs=[capcut_preview_img],
+            )
+        reset_crop_btn.click(
+            fn=lambda fr, fmt, cmode: (
+                100,
+                0,
+                0,
+                on_update_capcut_preview(fr, fmt, cmode, 100, 0, 0),
+            ),
+            inputs=[state_preview_frame, format_dd, crop_mode_dd],
+            outputs=[crop_zoom_sl, crop_pan_x_sl, crop_pan_y_sl, capcut_preview_img],
         )
 
         range_start_sl.release(
@@ -1371,6 +1444,9 @@ def build_ui() -> gr.Blocks:
                 state_plan,
                 scene_checkboxes,
                 crop_mode_dd,
+                crop_zoom_sl,
+                crop_pan_x_sl,
+                crop_pan_y_sl,
                 anime_mode_dd,
                 anime_crop_4_3_cb,
                 anime_native_fps_cb,
