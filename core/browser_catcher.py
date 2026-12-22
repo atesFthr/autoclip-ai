@@ -21,9 +21,11 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from config import get_storage_root
-from core.media_utils import get_ffmpeg_exe
+from core.media_utils import format_time, get_ffmpeg_exe, probe_video
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_EXTINF_RE = re.compile(r"#EXTINF:([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_RES_RE = re.compile(r"RESOLUTION=(\d+x\d+)", re.IGNORECASE)
 
 _AD_HOST_FRAGMENTS = (
     "doubleclick",
@@ -52,12 +54,41 @@ class CapturedStream:
     captured_at: float
     origin: str = ""
     cookie: str = ""
+    est_duration_sec: Optional[float] = None
+    resolutions: str = ""
+    has_discontinuity: bool = False
+
+    @property
+    def is_likely_ad(self) -> bool:
+        return self.est_duration_sec is not None and 0 < self.est_duration_sec < 45.0
 
     @property
     def display_label(self) -> str:
         host = urlparse(self.url).hostname or "stream"
-        clean_title = sanitize_filename(self.page_title)[:45] or "video"
-        return f"#{self.index} [{self.stream_type}] {clean_title} ({host})"
+        clean_title = sanitize_filename(self.page_title)[:40] or "video"
+        meta_parts = [self.stream_type]
+        if self.est_duration_sec is not None and self.est_duration_sec > 0:
+            dur_txt = format_time(self.est_duration_sec)
+            if self.is_likely_ad:
+                meta_parts.append(f"{dur_txt} ⚠️ реклама/превью")
+            else:
+                meta_parts.append(f"{dur_txt} ✅")
+        elif self.resolutions:
+            meta_parts.append(f"master {self.resolutions}")
+        meta = " | ".join(meta_parts)
+        return f"#{self.index} [{meta}] {clean_title} ({host})"
+
+
+def inspect_m3u8_text(text: str) -> Tuple[Optional[float], str, bool]:
+    """Parse HLS playlist text for total duration (seconds), master resolutions, and discontinuity."""
+    if not text or "#EXTM3U" not in text.upper():
+        return None, "", False
+    durations = [float(m.group(1)) for m in _EXTINF_RE.finditer(text)]
+    total_sec = sum(durations) if durations else None
+    res_list = sorted(set(_RES_RE.findall(text)), key=lambda r: int(r.split("x")[1]), reverse=True)
+    res_str = "/".join(r.split("x")[1] + "p" for r in res_list[:3]) if res_list else ""
+    has_disc = "#EXT-X-DISCONTINUITY" in text.upper()
+    return total_sec, res_str, has_disc
 
 
 def sanitize_filename(name: str) -> str:
@@ -176,6 +207,7 @@ class BrowserStreamCatcher:
                 context = None
                 last_err = None
                 # Prefer user's already-installed Chrome or Edge (zero extra browser download!)
+                used_channel = "chromium"
                 for channel in ("chrome", "msedge", None):
                     try:
                         kwargs = {
@@ -186,6 +218,7 @@ class BrowserStreamCatcher:
                         if channel:
                             kwargs["channel"] = channel
                         context = p.chromium.launch_persistent_context(**kwargs)
+                        used_channel = channel or "chromium"
                         break
                     except Exception as exc:
                         last_err = exc
@@ -201,10 +234,14 @@ class BrowserStreamCatcher:
                     return
 
                 def _attach_page(pg) -> None:
-                    def _on_request(req) -> None:
+                    def _on_response(resp) -> None:
+                        req = resp.request
                         stream_type = is_valid_media_stream_url(req.url)
                         if not stream_type:
                             return
+                        if resp.status >= 400:
+                            return
+
                         headers = req.headers or {}
                         referer = headers.get("referer") or pg.url or ""
                         origin = headers.get("origin") or ""
@@ -215,27 +252,42 @@ class BrowserStreamCatcher:
                         except Exception:
                             title = "anime_video"
 
+                        est_dur: Optional[float] = None
+                        res_str = ""
+                        has_disc = False
+                        if stream_type == "HLS (.m3u8)":
+                            try:
+                                body = resp.text()
+                                est_dur, res_str, has_disc = inspect_m3u8_text(body)
+                            except Exception:
+                                pass
+
                         with self._lock:
                             if req.url in self._seen_urls:
                                 return
                             self._seen_urls.add(req.url)
                             idx = len(self._captured) + 1
-                            self._captured.append(
-                                CapturedStream(
-                                    index=idx,
-                                    url=req.url,
-                                    referer=referer,
-                                    user_agent=ua,
-                                    page_title=title,
-                                    stream_type=stream_type,
-                                    captured_at=time.time(),
-                                    origin=origin,
-                                    cookie=cookie,
-                                )
+                            st_obj = CapturedStream(
+                                index=idx,
+                                url=req.url,
+                                referer=referer,
+                                user_agent=ua,
+                                page_title=title,
+                                stream_type=stream_type,
+                                captured_at=time.time(),
+                                origin=origin,
+                                cookie=cookie,
+                                est_duration_sec=est_dur,
+                                resolutions=res_str,
+                                has_discontinuity=has_disc,
                             )
-                            self._status = f"Поймано потоков: {len(self._captured)} (последний: #{idx} {stream_type})"
+                            self._captured.append(st_obj)
+                            self._status = (
+                                f"Браузер ({used_channel}) | Поймано потоков: {len(self._captured)} "
+                                f"(последний: {st_obj.display_label})"
+                            )
 
-                    pg.on("request", _on_request)
+                    pg.on("response", _on_response)
 
                 context.on("page", _attach_page)
                 page = context.pages[0] if context.pages else context.new_page()
@@ -326,16 +378,24 @@ def download_captured_streams(
         if st.cookie:
             headers["Cookie"] = st.cookie
 
-        # 1) For HLS (.m3u8), try direct FFmpeg stream copy first (avoids yt-dlp generic timeout on anime CDNs!)
+        # 1) For HLS (.m3u8) without discontinuity, try direct FFmpeg stream copy first
         downloaded_ok = False
         last_error = ""
-        if st.stream_type == "HLS (.m3u8)":
+        if st.stream_type == "HLS (.m3u8)" and not st.has_discontinuity:
             if progress_cb:
                 progress_cb((i - 1) / max(1, total), f"Скачивание HLS через FFmpeg ({i}/{total})...")
             ok_ff, err_ff = _download_hls_with_ffmpeg(ffmpeg_path, st.url, out_file, headers)
             if ok_ff:
-                succeeded.append(out_file)
-                downloaded_ok = True
+                # Verify downloaded file isn't truncated compared to playlist duration
+                try:
+                    actual_dur = probe_video(str(out_file)).duration
+                except Exception:
+                    actual_dur = 0.0
+                if st.est_duration_sec and st.est_duration_sec > 60 and actual_dur < st.est_duration_sec * 0.5:
+                    last_error = f"FFmpeg оборвался на {actual_dur:.0f}с из {st.est_duration_sec:.0f}с"
+                else:
+                    succeeded.append(out_file)
+                    downloaded_ok = True
             else:
                 last_error = err_ff
 
@@ -400,6 +460,10 @@ def _download_hls_with_ffmpeg(
         "-y",
         "-rw_timeout",
         "30000000",
+        "-allowed_extensions",
+        "ALL",
+        "-fflags",
+        "+discardcorrupt+genpts",
         "-reconnect",
         "1",
         "-reconnect_streamed",

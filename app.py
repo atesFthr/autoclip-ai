@@ -261,10 +261,12 @@ def on_browser_open(urls_text: str):
 def on_browser_refresh():
     streams = BROWSER_CATCHER.get_captured()
     labels = [s.display_label for s in streams]
+    # Auto-select full episodes and skip obvious <45s pre-roll ads by default
+    default_selected = [s.display_label for s in streams if not s.is_likely_ad] or labels
     msg = BROWSER_CATCHER.status
     if streams:
-        msg += f"\n\nНайдено потоков: **{len(streams)}**. Отметьте нужные серии (или оставьте все) и нажмите «Скачать»."
-    return msg, gr.update(choices=labels, value=labels)
+        msg += f"\n\nНайдено потоков: **{len(streams)}**. Короткие (<45с, реклама) сняты с выбора автоматически."
+    return msg, gr.update(choices=labels, value=default_selected)
 
 
 def on_browser_clear():

@@ -280,10 +280,18 @@ def test_stream_sniffer_html_extraction():
 
 
 def test_browser_catcher_stream_filtering():
-    from core.browser_catcher import is_valid_media_stream_url, sanitize_filename
+    from core.browser_catcher import inspect_m3u8_text, is_valid_media_stream_url, sanitize_filename
 
     assert is_valid_media_stream_url("https://cdn.example.com/hls/master.m3u8?k=1") == "HLS (.m3u8)"
     assert is_valid_media_stream_url("https://cdn.example.com/vid/ep1.mp4") == "MP4"
     assert is_valid_media_stream_url("https://cdn.example.com/hls/seg_001.ts") is None
     assert is_valid_media_stream_url("https://doubleclick.net/ad.mp4") is None
     assert sanitize_filename("Инуясики: Серия 1 / 1990*?") == "Инуясики Серия 1 1990"
+
+    m3u8_ad = "#EXTM3U\n#EXTINF:5.0,\nseg1.ts\n#EXTINF:10.0,\nseg2.ts\n#EXT-X-ENDLIST"
+    dur, res, disc = inspect_m3u8_text(m3u8_ad)
+    assert dur == 15.0 and res == "" and not disc
+
+    m3u8_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8"
+    dur2, res2, _ = inspect_m3u8_text(m3u8_master)
+    assert dur2 is None and "720p" in res2
