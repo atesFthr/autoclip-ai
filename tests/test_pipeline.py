@@ -412,15 +412,15 @@ def test_whole_scenes_proportional_count():
     from core.media_utils import VideoInfo
     from core.video_analyzer import AnalyzedVideo
 
-    assert compute_proportional_scene_count(12 * 60) == 2      # 12 min -> 2 scenes
-    assert compute_proportional_scene_count(24 * 60) in (3, 4) # 24 min -> 3-4 scenes
-    assert compute_proportional_scene_count(120 * 60) >= 15    # 2 hours -> 15+ scenes
+    assert compute_proportional_scene_count(12 * 60) in (3, 4)   # 12 min -> 3-4 scenes
+    assert compute_proportional_scene_count(24 * 60) in (6, 7, 8)  # 24 min -> ~7 scenes
+    assert compute_proportional_scene_count(120 * 60) >= 30    # 2 hours -> 30+ scenes
 
-    # Build a synthetic 24-minute analyzed timeline with 4 distinct dynamic humps
+    # Build a synthetic 24-minute analyzed timeline with 7 distinct dynamic humps
     n = 24 * 60  # 1 sample/sec
     ts = np.arange(n, dtype=np.float32)
     scores = np.full(n, 0.2, dtype=np.float32)
-    for center in (200, 560, 920, 1260):
+    for center in (120, 310, 500, 690, 880, 1070, 1260):
         scores[center - 20 : center + 25] = 0.92
     embs = np.eye(4, dtype=np.float32)[np.arange(n) % 4]
     av = AnalyzedVideo(
@@ -445,5 +445,5 @@ def test_whole_scenes_proportional_count():
         scene_min_sec=20.0,
         scene_max_sec=52.0,
     )
-    assert len(plan.clips) in (3, 4)
+    assert len(plan.clips) in (6, 7, 8)
     assert all(18.0 <= c.duration <= 54.0 for c in plan.clips)

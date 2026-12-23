@@ -164,8 +164,8 @@ def build_edit_plan(
     )
 
 
-def compute_proportional_scene_count(total_analyzed_seconds: float, minutes_per_scene: float = 7.0) -> int:
-    """Compute proportional number of whole scenes: ~12m -> 2, ~24m -> 3-4, ~2h -> 17."""
+def compute_proportional_scene_count(total_analyzed_seconds: float, minutes_per_scene: float = 3.5) -> int:
+    """Compute proportional number of whole scenes: ~12m -> 3-4, ~24m -> 7, ~2h -> 34."""
     mins = max(0.1, float(total_analyzed_seconds) / 60.0)
     return max(1, int(round(mins / max(1.0, float(minutes_per_scene)))))
 
@@ -188,7 +188,7 @@ def _match_whole_scenes(
     target_mid = 0.5 * (s_min + s_max)
 
     total_sec = sum(max(0.0, e - s) for av in analyzed_videos for s, e in av.ranges)
-    desired_count = compute_proportional_scene_count(total_sec, minutes_per_scene=7.0)
+    desired_count = compute_proportional_scene_count(total_sec, minutes_per_scene=3.5)
 
     # Collect smoothed peak islands across all videos & ranges
     islands: List[Tuple[float, AnalyzedVideo, Tuple[float, float], float, float, float, np.ndarray]] = []
