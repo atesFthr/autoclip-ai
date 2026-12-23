@@ -96,6 +96,9 @@ def load_editor_settings() -> Dict[str, object]:
         "anime_scale": 2,
         "split_multi": True,
         "max_batch_sec": 58,
+        "montage_mode": "🎬 Цельные сцены (без дробления, авто-кол-во)",
+        "scene_min_sec": 20,
+        "scene_max_sec": 52,
     }
     if not SETTINGS_PATH.exists():
         return defaults

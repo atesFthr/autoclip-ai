@@ -962,6 +962,8 @@ def run_analysis_and_plan(
     target_duration: float,
     use_speech_guard: bool,
     dedup_threshold: float,
+    scene_min_sec: float = 20.0,
+    scene_max_sec: float = 52.0,
     progress=gr.Progress(),
 ):
     v_paths = _extract_file_paths(video_files)
@@ -1014,6 +1016,8 @@ def run_analysis_and_plan(
         music=music_analysis,
         use_speech_guard=use_speech_guard,
         dedup_threshold=float(dedup_threshold),
+        scene_min_sec=float(scene_min_sec),
+        scene_max_sec=float(scene_max_sec),
     )
 
     gallery_items, choices = _build_gallery_and_choices(plan)
@@ -1390,14 +1394,15 @@ def build_ui() -> gr.Blocks:
                             show_label=False,
                         )
                     with gr.Column(scale=1):
-                        gr.HTML(_tip("Режим монтажа", "Пересортица — клип под ритм. Лучший отрезок — один цельный кусок экшена. Выжимка — краткий пересказ по порядку."))
+                        gr.HTML(_tip("Режим монтажа", "«Цельные сцены» — без 1-секундных обрывков! Автоматически берёт пропорционально длине видео: 12 мин → 1–2 сцены, 24 мин → 3–4 сцены, 2 часа → ~17 сцен по 20–52 сек."))
                         mode_dd = gr.Dropdown(
                             choices=[
+                                "🎬 Цельные сцены (без дробления, авто-кол-во)",
                                 "Пересортица / Клип (Remix)",
                                 "Один лучший отрезок (Peak Highlight)",
                                 "Сюжетная выжимка (Smart Digest)",
                             ],
-                            value="Пересортица / Клип (Remix)",
+                            value=str(saved_cfg.get("montage_mode", "🎬 Цельные сцены (без дробления, авто-кол-во)")),
                             show_label=False,
                         )
                     with gr.Column(scale=1):
@@ -1420,6 +1425,13 @@ def build_ui() -> gr.Blocks:
                             step=1,
                             show_label=False,
                         )
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        scene_min_pill = gr.HTML(_format_mmss_pill("Мин. длина цельной сцены", float(saved_cfg.get("scene_min_sec", 20))))
+                        scene_min_sl = gr.Slider(5, 60, value=float(saved_cfg.get("scene_min_sec", 20)), step=1, show_label=False)
+                    with gr.Column(scale=1):
+                        scene_max_pill = gr.HTML(_format_mmss_pill("Макс. длина цельной сцены", float(saved_cfg.get("scene_max_sec", 52))))
+                        scene_max_sl = gr.Slider(10, 120, value=float(saved_cfg.get("scene_max_sec", 52)), step=1, show_label=False)
 
                 with gr.Accordion("✂️ Выбрать рабочие участки видео ползунками (по умолчанию — весь ролик)", open=False):
                     gr.HTML(_tip("Ограничение диапазона", "Сдвиньте ползунки От и До, чтобы нарезать только нужную часть фильма (например, без титров)."))
@@ -1705,6 +1717,10 @@ def build_ui() -> gr.Blocks:
         duration_slider.change(fn=_format_duration_badge, inputs=[duration_slider], outputs=[duration_badge_html])
         max_batch_sl.input(fn=lambda v: _format_mmss_pill("Макс. длина одного ролика", v, 180.0), inputs=[max_batch_sl], outputs=[max_batch_badge_html])
         max_batch_sl.change(fn=lambda v: _format_mmss_pill("Макс. длина одного ролика", v, 180.0), inputs=[max_batch_sl], outputs=[max_batch_badge_html])
+        scene_min_sl.input(fn=lambda v: _format_mmss_pill("Мин. длина цельной сцены", v), inputs=[scene_min_sl], outputs=[scene_min_pill])
+        scene_min_sl.change(fn=lambda v: _format_mmss_pill("Мин. длина цельной сцены", v), inputs=[scene_min_sl], outputs=[scene_min_pill])
+        scene_max_sl.input(fn=lambda v: _format_mmss_pill("Макс. длина цельной сцены", v), inputs=[scene_max_sl], outputs=[scene_max_pill])
+        scene_max_sl.change(fn=lambda v: _format_mmss_pill("Макс. длина цельной сцены", v), inputs=[scene_max_sl], outputs=[scene_max_pill])
 
         for b_ctrl in (split_multi_cb, max_batch_sl):
             b_ctrl.change(
@@ -1731,6 +1747,8 @@ def build_ui() -> gr.Blocks:
                 duration_slider,
                 speech_guard_cb,
                 dedup_sl,
+                scene_min_sl,
+                scene_max_sl,
                 split_multi_cb,
                 max_batch_sl,
             ],
@@ -1749,9 +1767,9 @@ def build_ui() -> gr.Blocks:
             ],
         )
 
-        # Persist ALL editor sliders (audio, framing/scale, anime, batch) automatically across videos & restarts!
+        # Persist ALL editor sliders (audio, framing/scale, anime, batch, scene length) automatically!
         def _save_all_sliders(
-            sg, koa, oav, dd, cm, cz, cpx, cpy, am, ac43, anfps, astr, asc, sm, mb
+            sg, koa, oav, dd, cm, cz, cpx, cpy, am, ac43, anfps, astr, asc, sm, mb, mm, smin, smax
         ):
             save_editor_settings(
                 {
@@ -1770,6 +1788,9 @@ def build_ui() -> gr.Blocks:
                     "anime_scale": asc,
                     "split_multi": sm,
                     "max_batch_sec": mb,
+                    "montage_mode": mm,
+                    "scene_min_sec": smin,
+                    "scene_max_sec": smax,
                 }
             )
 
@@ -1789,6 +1810,9 @@ def build_ui() -> gr.Blocks:
             anime_scale_dd,
             split_multi_cb,
             max_batch_sl,
+            mode_dd,
+            scene_min_sl,
+            scene_max_sl,
         ]
         for p_ctrl in all_persisted_inputs:
             p_ctrl.change(fn=_save_all_sliders, inputs=all_persisted_inputs, outputs=[])

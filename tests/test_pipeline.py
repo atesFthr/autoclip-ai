@@ -405,3 +405,45 @@ def test_instant_preview_and_smart_seek_meta(synthetic_media):
         encoder_pref="libx264",
     )
     assert out_lb.exists() and probe_video(str(out_lb)).height == 1920
+
+
+def test_whole_scenes_proportional_count():
+    from core.matcher import build_edit_plan, compute_proportional_scene_count
+    from core.media_utils import VideoInfo
+    from core.video_analyzer import AnalyzedVideo
+
+    assert compute_proportional_scene_count(12 * 60) == 2      # 12 min -> 2 scenes
+    assert compute_proportional_scene_count(24 * 60) in (3, 4) # 24 min -> 3-4 scenes
+    assert compute_proportional_scene_count(120 * 60) >= 15    # 2 hours -> 15+ scenes
+
+    # Build a synthetic 24-minute analyzed timeline with 4 distinct dynamic humps
+    n = 24 * 60  # 1 sample/sec
+    ts = np.arange(n, dtype=np.float32)
+    scores = np.full(n, 0.2, dtype=np.float32)
+    for center in (200, 560, 920, 1260):
+        scores[center - 20 : center + 25] = 0.92
+    embs = np.eye(4, dtype=np.float32)[np.arange(n) % 4]
+    av = AnalyzedVideo(
+        info=VideoInfo("ep.mp4", 1280, 720, 24.0, float(n), n * 24, True),
+        ranges=[(0.0, float(n))],
+        timestamps=ts,
+        motion_scores=scores,
+        audio_scores=scores,
+        semantic_scores=scores,
+        novelty_scores=scores,
+        quality_mask=np.ones(n, dtype=bool),
+        combined_scores=scores,
+        scene_cuts=np.array([0.0, float(n)], dtype=np.float32),
+        embeddings=embs,
+        speech_pauses=[],
+    )
+    plan = build_edit_plan(
+        [av],
+        mode="🎬 Цельные сцены (без дробления, авто-кол-во)",
+        format_key="Shorts / Reels (9:16)",
+        target_duration=180.0,
+        scene_min_sec=20.0,
+        scene_max_sec=52.0,
+    )
+    assert len(plan.clips) in (3, 4)
+    assert all(18.0 <= c.duration <= 54.0 for c in plan.clips)
