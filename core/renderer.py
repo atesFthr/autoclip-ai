@@ -193,22 +193,19 @@ def render_edit_plan(
                 cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
                 null_audio_idx = len([x for x in cmd if x == "-i"]) - 1
 
-            # Assemble video filtergraph
+            # Assemble video filtergraph safely (chain each stage via explicit [v0],[v1]... pads)
             if logo_input_idx is not None and watermark and watermark.boxes:
                 bx, by, bw, bh = watermark.boxes[0]
-                pre_chain = ",".join(vf_parts) + "," if vf_parts else ""
-                fc = (
-                    f"[0:v]{pre_chain}null[v0];"
-                    f"[{logo_input_idx}:v]scale={bw}:{bh}[lg];"
-                    f"[v0][lg]overlay={bx}:{by}[vwm];"
-                    f"[vwm]{crop_vf},fps={dst_fps:.4f},format=yuv420p[vout]"
-                )
-                cmd += ["-filter_complex", fc, "-map", "[vout]"]
+                stages = list(vf_parts)
+                fc_parts, cur_pad = _chain_filter_stages(stages, "[0:v]")
+                fc_parts.append(f"[{logo_input_idx}:v]scale={bw}:{bh}[lg]")
+                fc_parts.append(f"{cur_pad}[lg]overlay={bx}:{by}[vwm]")
+                fc_parts.append(f"[vwm]{crop_vf},fps={dst_fps:.4f},format=yuv420p[vout]")
+                cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[vout]"]
             elif ";" in crop_vf or any(";" in p for p in vf_parts):
-                chain = ";".join(vf_parts + [crop_vf])
-                # Wrap cleanly via filter_complex
-                fc = f"[0:v]{chain},fps={dst_fps:.4f},format=yuv420p[vout]"
-                cmd += ["-filter_complex", fc, "-map", "[vout]"]
+                fc_parts, cur_pad = _chain_filter_stages(vf_parts, "[0:v]")
+                fc_parts.append(f"{cur_pad}{crop_vf},fps={dst_fps:.4f},format=yuv420p[vout]")
+                cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[vout]"]
             else:
                 vf_all = ",".join(vf_parts + [crop_vf, f"fps={dst_fps:.4f}", "format=yuv420p"])
                 cmd += ["-vf", vf_all, "-map", "0:v:0"]
@@ -288,6 +285,40 @@ def render_edit_plan(
     if progress_cb:
         progress_cb(1.0, f"Готово! Сохранено в {output_path.name}")
     return output_path
+
+
+def _chain_filter_stages(vf_parts: List[str], in_pad: str = "[0:v]") -> tuple[List[str], str]:
+    """Chain linear and multi-branch filter strings cleanly via [vst0], [vst1], ... pads."""
+    if not vf_parts:
+        return [], in_pad
+
+    fc_parts: List[str] = []
+    cur = in_pad
+    linear_buf: List[str] = []
+    stage_idx = 0
+
+    def _flush_linear() -> None:
+        nonlocal cur, stage_idx, linear_buf
+        if not linear_buf:
+            return
+        nxt = f"[vst{stage_idx}]"
+        stage_idx += 1
+        fc_parts.append(f"{cur}{','.join(linear_buf)}{nxt}")
+        cur = nxt
+        linear_buf = []
+
+    for part in vf_parts:
+        if ";" in part:
+            _flush_linear()
+            nxt = f"[vst{stage_idx}]"
+            stage_idx += 1
+            fc_parts.append(f"{cur}{part}{nxt}")
+            cur = nxt
+        else:
+            linear_buf.append(part)
+
+    _flush_linear()
+    return fc_parts, cur
 
 
 def _video_encoder_args(encoder: str) -> List[str]:

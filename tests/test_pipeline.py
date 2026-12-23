@@ -384,9 +384,24 @@ def test_instant_preview_and_smart_seek_meta(synthetic_media):
     ns2, ne2, p_s2, p_e2, html_e = on_nudge_trim(10.0, 20.0, 0.0, 1.0, 0.0)
     assert ns2 == 10.0 and ne2 == 21.0 and "00:21" in p_e2 and 'data-seek="end"' in html_e
 
-    # Letterbox (black bars top/bottom with scalar zoom) works in both preview & FFmpeg filter
+    # Letterbox (black bars top/bottom with scalar zoom) works in both preview & full FFmpeg render with Anime Restore!
     dummy = np.full((180, 320, 3), 140, dtype=np.uint8)
     lb_prev = render_capcut_preview_frame(dummy, 1080, 1920, crop_mode="letterbox", zoom=1.15)
     assert lb_prev.shape == (426, 240, 3)
     lb_flt = build_crop_filter(1920, 1080, 1080, 1920, crop_mode="letterbox", zoom=1.15)
     assert "color=black@1" in lb_flt and "overlay=" in lb_flt
+
+    from core.anime_enhancer import AnimeEnhanceConfig
+    ve = VectorEngine(use_openclip=False)
+    av = analyze_video(str(synthetic_media["video"]), ranges=[(3.0, 7.0)], vector_engine=ve, use_cache=False, sample_fps=2.0)
+    plan = build_edit_plan([av], mode="Один лучший отрезок (Peak Highlight)", format_key="Shorts / Reels (9:16)", target_duration=2.0)
+    out_lb = synthetic_media["root"] / "test_letterbox_anime.mp4"
+    render_edit_plan(
+        plan,
+        out_lb,
+        crop_mode="letterbox",
+        crop_zoom=1.15,
+        anime_enhance=AnimeEnhanceConfig(mode="Быстрая аниме-реставрация (FFmpeg)", auto_crop_4_3=True, preserve_native_fps=True),
+        encoder_pref="libx264",
+    )
+    assert out_lb.exists() and probe_video(str(out_lb)).height == 1920
