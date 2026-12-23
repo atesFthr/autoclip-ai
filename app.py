@@ -962,8 +962,8 @@ def run_analysis_and_plan(
     target_duration: float,
     use_speech_guard: bool,
     dedup_threshold: float,
-    scene_min_sec: float = 20.0,
-    scene_max_sec: float = 52.0,
+    scene_min_sec: float = 40.0,
+    scene_max_sec: float = 90.0,
     progress=gr.Progress(),
 ):
     v_paths = _extract_file_paths(video_files)
@@ -1394,7 +1394,7 @@ def build_ui() -> gr.Blocks:
                             show_label=False,
                         )
                     with gr.Column(scale=1):
-                        gr.HTML(_tip("Режим монтажа", "«Цельные сцены» — без 1-секундных обрывков! Автоматически берёт пропорционально длине видео: 12 мин → 3–4 сцены, 24 мин → 7–8 сцен, 2 часа → ~34 сцены по 20–52 сек."))
+                        gr.HTML(_tip("Режим монтажа", "«Цельные сцены» — без 1-секундных обрывков! Автоматически подбирает естественную длину каждой сцены от 00:40 до 01:30 (12 мин → 3–4 сцены, 24 мин → 7–8 сцен, 2 часа → ~34 сцены)."))
                         mode_dd = gr.Dropdown(
                             choices=[
                                 "🎬 Цельные сцены (без дробления, авто-кол-во)",
@@ -1427,11 +1427,11 @@ def build_ui() -> gr.Blocks:
                         )
                 with gr.Row():
                     with gr.Column(scale=1):
-                        scene_min_pill = gr.HTML(_format_mmss_pill("Мин. длина цельной сцены", float(saved_cfg.get("scene_min_sec", 20))))
-                        scene_min_sl = gr.Slider(5, 60, value=float(saved_cfg.get("scene_min_sec", 20)), step=1, show_label=False)
+                        scene_min_pill = gr.HTML(_format_mmss_pill("Мин. длина цельной сцены", float(saved_cfg.get("scene_min_sec", 40))))
+                        scene_min_sl = gr.Slider(10, 90, value=float(saved_cfg.get("scene_min_sec", 40)), step=1, show_label=False)
                     with gr.Column(scale=1):
-                        scene_max_pill = gr.HTML(_format_mmss_pill("Макс. длина цельной сцены", float(saved_cfg.get("scene_max_sec", 52))))
-                        scene_max_sl = gr.Slider(10, 120, value=float(saved_cfg.get("scene_max_sec", 52)), step=1, show_label=False)
+                        scene_max_pill = gr.HTML(_format_mmss_pill("Макс. длина цельной сцены", float(saved_cfg.get("scene_max_sec", 90))))
+                        scene_max_sl = gr.Slider(20, 180, value=float(saved_cfg.get("scene_max_sec", 90)), step=1, show_label=False)
 
                 with gr.Accordion("✂️ Выбрать рабочие участки видео ползунками (по умолчанию — весь ролик)", open=False):
                     gr.HTML(_tip("Ограничение диапазона", "Сдвиньте ползунки От и До, чтобы нарезать только нужную часть фильма (например, без титров)."))

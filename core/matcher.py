@@ -110,8 +110,8 @@ def build_edit_plan(
     music: Optional[MusicAnalysis] = None,
     use_speech_guard: bool = True,
     dedup_threshold: float = DEDUP_COSINE_THRESHOLD,
-    scene_min_sec: float = 20.0,
-    scene_max_sec: float = 52.0,
+    scene_min_sec: float = 40.0,
+    scene_max_sec: float = 90.0,
 ) -> EditPlan:
     """Create an EditPlan across 1..N analyzed videos using the chosen montage mode."""
     preset = FORMAT_PRESETS.get(format_key, FORMAT_PRESETS["Shorts / Reels (9:16)"])
@@ -172,8 +172,8 @@ def compute_proportional_scene_count(total_analyzed_seconds: float, minutes_per_
 
 def _match_whole_scenes(
     analyzed_videos: List[AnalyzedVideo],
-    scene_min_sec: float = 20.0,
-    scene_max_sec: float = 52.0,
+    scene_min_sec: float = 40.0,
+    scene_max_sec: float = 90.0,
     use_speech_guard: bool = True,
     dedup_threshold: float = DEDUP_COSINE_THRESHOLD,
 ) -> List[ClipDecision]:
