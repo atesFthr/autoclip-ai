@@ -844,16 +844,51 @@ def on_apply_clip_trim(
     split_multi: bool,
     max_batch_sec: float,
 ):
-    if plan is None or selected_clip_id < 0:
-        raise gr.Error("Сначала кликните по нужной сцене в галерее!")
-    clip = next((c for c in plan.clips if c.clip_id == selected_clip_id), None)
+    if plan is None or not plan.clips:
+        gr.Warning("Сначала нажмите «1. Найти лучшие сцены».")
+        return (
+            plan,
+            undo_stack,
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            "⚠️ Сначала нажмите **«🔍 1. Найти лучшие сцены»**, затем выберите нужную карточку слева.",
+            gr.update(),
+        )
+    if selected_clip_id is None or int(selected_clip_id) < 0:
+        gr.Warning("Сначала кликните ЛКМ по нужной сцене в галерее слева.")
+        return (
+            plan,
+            undo_stack,
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            "⚠️ Сначала **кликните ЛКМ по нужной сцене** в галерее слева, чтобы сохранить её границы.",
+            gr.update(),
+        )
+    clip = next((c for c in plan.clips if c.clip_id == int(selected_clip_id) and c.enabled), None)
     if clip is None:
-        raise gr.Error("Выбранная сцена не найдена.")
+        gr.Warning("Выбранная сцена уже удалена или не найдена. Кликните по другой сцене слева.")
+        return (
+            plan,
+            undo_stack,
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            "⚠️ Выбранная сцена уже удалена или не найдена. **Кликните ЛКМ по любой сцене слева.**",
+            gr.update(),
+        )
 
-    s = max(0.0, float(new_start))
-    e = max(s + 0.4, float(new_end))
-    vinfo = probe_video(clip.video_path)
-    e = min(e, max(s + 0.4, vinfo.duration))
+    raw_s = clip.start if new_start is None else float(new_start)
+    raw_e = clip.end if new_end is None else float(new_end)
+    s = max(0.0, raw_s)
+    e = max(s + 0.4, raw_e)
+    try:
+        vinfo = probe_video(clip.video_path)
+        if vinfo.duration > 0:
+            e = min(e, max(s + 0.4, vinfo.duration))
+    except Exception:
+        pass
 
     new_stack = list(undo_stack or []) + [_snapshot_plan(plan)]
     clip.start = s
