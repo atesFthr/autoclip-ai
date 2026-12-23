@@ -954,6 +954,7 @@ def on_undo_clip_edit(
 def run_analysis_and_plan(
     video_files,
     music_files,
+    use_custom_ranges: bool,
     range_start: float,
     range_end: float,
     saved_ranges: List[List[float]],
@@ -972,10 +973,10 @@ def run_analysis_and_plan(
 
     m_paths = _extract_file_paths(music_files)
 
-    primary_ranges: List[Tuple[float, float]] = []
+    primary_ranges: Optional[List[Tuple[float, float]]] = None
     if saved_ranges:
         primary_ranges = [(float(r[0]), float(r[1])) for r in saved_ranges]
-    elif range_end > range_start + 0.5:
+    elif use_custom_ranges and range_end > range_start + 0.5:
         primary_ranges = [(float(range_start), float(range_end))]
 
     analyzed: List[AnalyzedVideo] = []
@@ -1434,7 +1435,11 @@ def build_ui() -> gr.Blocks:
                         scene_max_sl = gr.Slider(20, 180, value=float(saved_cfg.get("scene_max_sec", 90)), step=1, show_label=False)
 
                 with gr.Accordion("✂️ Выбрать рабочие участки видео ползунками (по умолчанию — весь ролик)", open=False):
-                    gr.HTML(_tip("Ограничение диапазона", "Сдвиньте ползунки От и До, чтобы нарезать только нужную часть фильма (например, без титров)."))
+                    gr.HTML(_tip("Ограничение диапазона", "Включите галочку ниже, если хотите нарезать только часть фильма (например, без титров). Когда галочка выключена — программа гарантированно анализирует ВСЁ видео целиком."))
+                    use_custom_ranges_cb = gr.Checkbox(
+                        value=False,
+                        label="✂️ Ограничить анализ выбранными ползунками (выкл = ВСЁ видео целиком)",
+                    )
                     with gr.Row():
                         with gr.Column(scale=1):
                             range_start_pill = gr.HTML(_format_mmss_pill("От", 0.0))
@@ -1739,6 +1744,7 @@ def build_ui() -> gr.Blocks:
             inputs=[
                 video_input,
                 music_input,
+                use_custom_ranges_cb,
                 range_start_sl,
                 range_end_sl,
                 state_ranges,
